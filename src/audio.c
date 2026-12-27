@@ -1,6 +1,7 @@
 #include "blood.h"
 #include <SDL.h>
 #include <stdio.h>
+#include <string.h>
 
 // The sample directory at $1cf0c stores pairs of addresses, end exclusive.
 // Offsets here are relative to BLOOD_VX at $4b400.
@@ -30,11 +31,79 @@ typedef struct {
   int slot;
 } Part;
 
+// $1bc16 enables noise on PSG channel A and a square wave on B.
+// The IKBD handler at $179ea updates both independently of sample playback.
+enum {
+  PsgClock = 2000000,
+  AlertPeriod = 44,
+  ImpactPeriod = 511,
+  EnvelopePeriod = 0x1fff,
+  NoiseMask = 31,
+  MaxEngineVolume = 7
+};
+typedef struct {
+  unsigned noisePhase, tonePhase, shift;
+  unsigned volume, noisePeriod, envelope, envelopePhase;
+  bool alert, high;
+} ProbeSound;
+
+static void set_engine(ProbeSound* p, unsigned speed, bool alert) {
+  p->volume = speed < MaxEngineVolume ? speed : MaxEngineVolume;
+  p->noisePeriod = (~speed) & NoiseMask;
+  p->alert = alert;
+}
+
+// The one-shot shape at $1bc3a gates channel C with noise and tone.
+// It runs alongside the collision samples and alone during probe loss.
+static void impact(ProbeSound* p) {
+  *p = (ProbeSound){.envelope = 31, .noisePeriod = NoiseMask};
+}
+
+// Advance at chip clock rates, keeping fractional cycles across SDL
+// callbacks. Levels approximate the logarithmic PSG ladder in signed PCM.
+static int probe_sample(ProbeSound* p) {
+  if (!p->volume && !p->alert && !p->envelope) return 0;
+  static const int amplitude[] = {0, 160, 226, 320, 453, 640, 905, 1280, 1810};
+  unsigned period = p->envelope ? NoiseMask : p->noisePeriod;
+  unsigned noiseTicks = 16 * Rate * (period ? period : 1);
+  if (!p->shift) p->shift = 1;
+  p->noisePhase += PsgClock;
+  while (p->noisePhase >= noiseTicks) {
+    p->noisePhase -= noiseTicks;
+    unsigned feedback = (p->shift ^ (p->shift >> 3)) & 1;
+    p->shift = (p->shift >> 1) | (feedback << 16);
+  }
+  unsigned halfCycle = 8 * Rate * (p->envelope ? ImpactPeriod : AlertPeriod);
+  p->tonePhase += PsgClock;
+  if (p->tonePhase >= halfCycle) {
+    p->tonePhase -= halfCycle;
+    p->high = !p->high;
+  }
+  bool noise = p->shift & 1;
+  if (p->envelope) {
+    int level = 8000 >> ((31 - p->envelope) / 4);
+    p->envelopePhase += PsgClock;
+    if (p->envelopePhase >= 8u * Rate * EnvelopePeriod) {
+      p->envelopePhase -= 8u * Rate * EnvelopePeriod;
+      if (!--p->envelope) {
+        // Channel B resumes with a much shorter period than channel C.
+        p->tonePhase = 0;
+        p->high = false;
+      }
+    }
+    return noise && p->high ? level : -level / 3;
+  }
+  int engine = amplitude[p->volume];
+  int alert = p->alert ? amplitude[8] : 0;
+  return (noise ? engine : -engine) + (p->high ? alert : -alert);
+}
+
 typedef struct {
   Part parts[MaxParts];
   unsigned count, current, phase;
   int filtered;
   bool title;
+  ProbeSound probe;
 } Playback;
 
 static Playback active, title_track;
@@ -110,7 +179,11 @@ static void sample(Playback* p, int id, unsigned period) {
 // is interrupted by the arrival routine once the visual transition ends.
 static void effect(Playback* p, Sound event) {
   switch (event) {
+    case SoundLoss:
+      impact(&p->probe);
+      return;
     case SoundHit:
+      impact(&p->probe);
       sample(p, 7, 200);
       sample(p, 5, 33);
       sample(p, -16, 40);
@@ -215,7 +288,8 @@ static unsigned lookup(const Byte* samples, Part part, unsigned pos) {
 static void render(Playback* p, int16_t* out, unsigned frames) {
   for (unsigned i = 0; i < frames; i++) {
     int level = 0;
-    if (p->current < p->count) {
+    bool playing = p->current < p->count;
+    if (playing) {
       Part part = p->parts[p->current];
       unsigned duration = PhasePerPeriod * part.period;
       unsigned pos = p->phase / duration;
@@ -231,6 +305,9 @@ static void render(Playback* p, int16_t* out, unsigned frames) {
         if (p->title && p->current == p->count) p->current = 0;
       }
     }
+    // Launch and revisit wait for the voice cue. A hit owns A/B until
+    // the sample sequence ends, while its channel C envelope keeps running.
+    if (!playing || p->probe.envelope) level += probe_sample(&p->probe);
     p->filtered += (level - p->filtered) / 4;
     if (!level && p->filtered > -4 && p->filtered < 4) p->filtered = 0;
     out[i] = (int16_t)p->filtered;
@@ -280,6 +357,13 @@ void audio_mute(void) {
   audio_stop();
 }
 
+void probe_audio(unsigned speed, bool alert) {
+  if (!device || muted) return;
+  SDL_LockAudioDevice(device);
+  set_engine(&active.probe, speed, alert);
+  SDL_UnlockAudioDevice(device);
+}
+
 void sound_play(Sound event) {
   if (!device || muted) return;
   Playback p = {0};
@@ -298,17 +382,82 @@ void speak(const Record* line, bool greeting) {
 int speaking_slot(void) {
   if (!device) return -1;
   SDL_LockAudioDevice(device);
-  int slot =
-      active.current < active.count ? active.parts[active.current].slot : -1;
+  // A greeting or its pause precedes the first spoken symbol.
+  int slot = -1;
+  if (active.current < active.count) {
+    slot = active.parts[active.current].slot;
+    if (slot < 0) slot = SilentSlot;
+  }
   SDL_UnlockAudioDevice(device);
   return slot;
+}
+
+// The reference sweep covers every throttle value. Keep the expected PSG
+// bytes independent of the oscillator so a tuning change cannot hide a mapping
+// error.
+static bool probe_audio_test(void) {
+  Playback flight = {0};
+  int16_t block[1024], split[1024];
+  for (unsigned speed = 0; speed <= 22; speed++) {
+    set_engine(&flight.probe, speed, false);
+    if (flight.probe.volume != (speed < 7 ? speed : 7) ||
+        flight.probe.noisePeriod != 31 - speed)
+      return false;
+    Playback other = flight;
+    render(&flight, block, 1024);
+    render(&other, split, 301);
+    render(&other, split + 301, 723);
+    if (memcmp(block, split, sizeof block)) return false;
+    int peak = 0;
+    for (int i = 0; i < 1024; i++)
+      if (block[i] > peak) peak = block[i];
+    if (!!speed != !!peak) return false;
+  }
+  // With the engine stopped, B toggles twice per period of 44.
+  ProbeSound alert = {0};
+  set_engine(&alert, 0, true);
+  unsigned edges = 0;
+  for (int i = 0; i < Rate; i++) {
+    bool high = alert.high;
+    probe_sample(&alert);
+    edges += high != alert.high;
+  }
+  if (edges != 5681) return false;
+
+  Playback launch = {0};
+  effect(&launch, SoundLaunch);
+  Playback voice_only = launch;
+  set_engine(&launch.probe, 22, true);
+  render(&launch, block, 1024);
+  render(&voice_only, split, 1024);
+  if (memcmp(block, split, sizeof block)) return false;
+  Playback hit = {0};
+  effect(&hit, SoundHit);
+  set_engine(&hit.probe, 6, false);
+  if (!hit.probe.envelope || !hit.count) return false;
+  for (int i = 0; i < 160; i++) render(&hit, block, 1024);
+  if (hit.current != hit.count || hit.probe.envelope || !hit.probe.volume)
+    return false;
+  unsigned phase = hit.probe.noisePhase;
+  render(&hit, block, 1024);
+  if (hit.probe.noisePhase == phase) return false;
+  Playback loss = {0};
+  effect(&loss, SoundLoss);
+  render(&loss, block, 1024);
+  if (!block[0] || !loss.probe.envelope) return false;
+  for (int i = 0; i < 55; i++) render(&loss, block, 1024);
+  if (loss.probe.envelope || block[1023]) return false;
+  puts(
+      "Probe noise, alert, launch priority, collision recovery and loss "
+      "passed");
+  return true;
 }
 
 // Compare with the Pocketsoft MIGRAX capture at VBL 13000: $18fee
 // contains 18 18 18, $1cf9c contains the two fragment windows and
 // $1cfd4 contains period 110 followed by forward and reverse commands.
 int audio_test(void) {
-  if (!title_track.count) return 1;
+  if (!title_track.count || !probe_audio_test()) return 1;
   Playback intro = title_track;
   int16_t test_buffer[1024];
   uint64_t duration = 0;

@@ -158,7 +158,11 @@ bool load_game(const char* path, unsigned* seconds) {
   bool ok =
       fread(b, 1, SaveSize, f) == SaveSize && fgetc(f) == EOF && !ferror(f);
   fclose(f);
-  return ok && decode(b, seconds);
+  if (!ok || !decode(b, seconds)) return false;
+  // $1839a refreshes the map lookup after restoring all save blocks.
+  // Boarding previously cleared the cached resident but kept the site.
+  arrive();
+  return true;
 }
 
 bool save_game(const char* path, unsigned seconds) {
@@ -177,9 +181,40 @@ bool save_game(const char* path, unsigned seconds) {
   return true;
 }
 
+static bool opaque_round_trip(Byte image[SaveSize], unsigned seconds) {
+  Byte before[SaveSize], after[SaveSize], state_before[SaveSize];
+  Byte opaque[sizeof extra];
+  memcpy(opaque, extra, sizeof extra);
+  memcpy(before, image, sizeof before);
+  for (unsigned i = 0; i < sizeof extra; i++)
+    image[SaveExtra + i] = (Byte)(i * 73 + 19);
+  if (!decode(image, &seconds)) goto fail;
+
+  encode(after, seconds);
+  if (memcmp(image + SaveExtra, after + SaveExtra, sizeof extra)) goto fail;
+
+  // A rejected image must leave the complete serialized state untouched.
+  encode(state_before, seconds);
+  image[SaveHour] = 0x2a;
+  unsigned rejected_seconds = seconds;
+  bool rejected = !decode(image, &rejected_seconds);
+  encode(after, seconds);
+  bool unchanged = rejected && rejected_seconds == seconds &&
+                   !memcmp(state_before, after, sizeof after);
+  memcpy(extra, opaque, sizeof extra);
+  memcpy(image, before, sizeof before);
+  return unchanged;
+
+fail:
+  memcpy(extra, opaque, sizeof extra);
+  memcpy(image, before, sizeof before);
+  return false;
+}
+
 int state_test(void) {
   Galaxy original = galaxy;
-  Byte initial[StoryBytes], b[SaveSize];
+  Byte initial[StoryBytes], b[SaveSize], opaque[sizeof extra];
+  memcpy(opaque, extra, sizeof opaque);
   memcpy(initial, story, sizeof initial);
   int site = galaxy.resident;
   if (!contact_begin() || can_board()) return 1;
@@ -223,9 +258,12 @@ int state_test(void) {
   if (!decode(b, &seconds) || !rescued() || seconds != 7201 ||
       galaxy.deadline != UINT16_MAX)
     return 1;
+  if (!opaque_round_trip(b, 7201)) return 1;
+  puts("Opaque save bytes and rejected-load rollback passed");
   puts("Torka rescue and restore passed");
   galaxy = original;
   memcpy(story, initial, sizeof initial);
+  memcpy(extra, opaque, sizeof extra);
   puts("Transport, planet state and save round trip passed");
   return 0;
 }

@@ -29,11 +29,12 @@ enum {
 };
 
 static Byte heights[Rows][Span], view[WireHeight][PanelWidth];
-static uint16_t seed;
+// The terrain and landing routines share $1c6de across launches.
+static uint16_t seed = 0x1234;
 static int front, distance, speed, altitude, damage, progress;
 static int modes[5], descent, width, goal;
 static int canyon, bend, hold, slope, offset;
-static int aim_x, aim_y, warning;
+static int aim_x = AimLeft, aim_y, warning;
 static unsigned frames, loss_frame;
 static uint32_t loss_seed;
 // $1c2f0 holds 16.16 sample addresses. Store just the lateral part
@@ -119,21 +120,29 @@ static void subdivide(Byte* base, int step, int count, int mode, int depth) {
 // $1c866-$1c954. Each bend has two straight stretches, with their
 // lengths selected by the same generator as the terrain samples.
 static void canyon_row(int index) {
-  Byte* row = heights[index];
   static const int turn[] = {12,  8,  4,  0, -4, -8, -12, -14,
                              -12, -8, -4, 0, 4,  8,  12,  14};
   if (--hold < 0) {
     slope = turn[bend];
+    offset += slope;
     bend = (bend + 1) & 15;
     if (!(bend & 7)) hold = random16() & 31;
+  } else {
+    // $1c8bc only tests the bounds during a held slope. Overshoot
+    // survives the turn, with a two-sample correction on this row.
+    offset += slope;
+    if (offset < 0 || offset >= 640) {
+      bend = offset < 0 ? 8 : 0;
+      offset += offset < 0 ? 2 : -2;
+      hold = 0;
+    }
   }
-  offset += slope;
-  if (offset < 0 || offset >= 640) {
-    bend = offset < 0 ? 8 : 0;
-    offset = offset < 0 ? 0 : 639;
-    hold = 0;
+  unsigned first = index * Span + offset + 128;
+  Byte base[257];
+  for (unsigned i = 0; i < sizeof base; i++) {
+    unsigned addr = first + i;
+    base[i] = addr < Rows * Span ? heights[addr / Span][addr % Span] : 0;
   }
-  Byte* base = row + offset + 128;
   memset(base + 32, 255, 193);
   subdivide(base, 16, 1, modes[4], 3);
   subdivide(base + 224, 16, 1, modes[4], 3);
@@ -142,10 +151,10 @@ static void canyon_row(int index) {
   base[112] = random16();
   subdivide(base + 96, 8, 4, modes[4], 3);
   // $1c9ba clamps a full 512 bytes, even beyond the carved opening.
-  int first = offset + 128;
-  for (int i = 0; i < 512; i++) {
-    unsigned address = (index * Span + first + i) & (Rows * Span - 1);
+  for (int i = 0; i < 512 && first + i < Rows * Span; i++) {
+    unsigned address = first + i;
     Byte* v = &heights[address / Span][address % Span];
+    if ((unsigned)i < sizeof base) *v = base[i];
     if (*v < TerrainFloor) *v = TerrainFloor;
   }
 }
@@ -158,14 +167,18 @@ static void next_row(int index) {
     if (canyon <= 128) {
       canyon_row(index);
       canyon++;
-    } else
-      goal = 1;
-    return;
+      return;
+    }
+    // $1c956 falls through into ridge generation with the row address
+    // already aligned. Its final random draws seed the landing backdrop.
+    goal = 1;
+    progress &= 32767;
   }
   if (progress < 32768) {
     int drift = turn();
     progress = (progress + (64 - (drift < 0 ? -drift : drift)) * 4) & 65535;
-    if (progress >= 32768) track[index] = Centre * 512;
+    // $1c78a replaces only the integer word of the 16.16 address.
+    if (progress >= 32768) track[index] = Centre * 512 + (track[index] & 511);
   }
   if (progress >= 32768 && width > 32) {
     // $1c794 narrows the opening by eight samples each row.
@@ -175,6 +188,9 @@ static void next_row(int index) {
     subdivide(row + 736, 16, 1, modes[4], 2);
     subdivide(row + 512 - width, 16, 1, modes[4], 2);
     subdivide(row + 512 + width, 16, 1, modes[4], 2);
+    // $1c7fe shares the canyon floor pass, including the outer slopes.
+    for (int i = 256; i < 768; i++)
+      if (row[i] < TerrainFloor) row[i] = TerrainFloor;
     width -= 8;
   } else if (progress >= 32768) {
     heading = 0;
@@ -187,7 +203,7 @@ static void next_row(int index) {
     canyon++;
   } else {
     // $1c990 centres the next ridge on the predicted camera path.
-    int start = sample_at(index) - 256 + (random16() & 63);
+    int start = (goal ? 0 : sample_at(index)) - 256 + (random16() & 63);
     // A turn can place a ridge across the next 1024-byte boundary.
     // Keep the original contiguous samples, wrapping the terrain ring.
     Byte ridge[512];
@@ -216,14 +232,18 @@ void launch_probe(void) {
   loss_frame = 0;
   for (int r = 0; r < Rows; r++)
     for (int x = 0; x < Span; x++) heights[r][x] = fill[x & 3];
-  seed = 0x1234;
   front = progress = damage = goal = 0;
   for (int r = 0; r < Rows; r++) track[r] = Centre * 512;
-  heading = exposure = 0;
+  // $1bcae and $1bd54 clear only the integer word of the turn.
+  heading &= 511;
+  // $1ca6c clears the count, but $17a46 toggles a separate byte at
+  // $17a80. An odd prior count delays the ninth pulse by one packet.
+  exposure = (exposure & 1) ? 17 : 0;
   alarm = false;
   frames = warning = 0;
   memset(view, 0, sizeof view);
-  aim_x = NeutralX;
+  // $1cb1a steers once with the previous packet at $1c2c8 before
+  // the IKBD replies. At cold boot its zero byte means AimLeft.
   aim_y = NeutralY;
   canyon = 0;
   descent = 1;
@@ -256,6 +276,7 @@ void skip_to_landing(void) {
   // A skipped descent has no pilot altitude. Use a mid-height view and
   // follow each bend, rather than placing all ten rows at the last offset.
   altitude = 128;
+  distance = NearDepth;
   while (!goal) {
     int row = (front + VisibleRows) % Rows;
     next_row(row);
@@ -305,13 +326,15 @@ static void update_warning(void) {
   }
 }
 
-static void detect_probe(void) {
+static bool detect_probe(void) {
   // $1bd36 and $17a40. Bit four lowers the detection threshold
   // from 4088 to 160. Only alternate high samples count.
   if ((galaxy.status & GuardedSite) && altitude >= DetectionAltitude) {
     exposure = (exposure + 1) % 18;
     if (exposure == 17) alarm = true;
+    return (exposure & 1) != 0;
   }
+  return false;
 }
 
 // $1c3f0 draws from front to back into two bitplanes. Each terrain
@@ -423,8 +446,6 @@ int fly_probe(int x, int y, int throttle) {
   memcpy(camera_track, track, sizeof track);
   camera_eye = descent ? altitude * 32 : height_eighths * 4;
   project(0);
-  // The first IKBD position has not arrived at the initial projection.
-  if (descent && frames == 1) aim_x = 48;
   steer();
   update_warning();
   if (descent) {
@@ -439,7 +460,11 @@ int fly_probe(int x, int y, int throttle) {
     }
   } else
     controls(x, y, throttle);
-  detect_probe();
+  bool pulse = detect_probe();
+  if (damage >= FatalDamage)
+    sound_play(SoundLoss);
+  else if (!goal)
+    probe_audio(speed, pulse);
   return damage >= FatalDamage ? -1 : goal;
 }
 
@@ -577,8 +602,24 @@ void landing_prepare(bool from_flight) {
   if (eye < 64) eye = 64;
   int skyline[PanelWidth];
   memset(ground, 0, sizeof ground);
+  // $1cbaa closes the remaining distance one unit at a time. The last
+  // wireframe at depth two survives wherever neither the land nor the
+  // offset sky mask overwrites it. Earlier frames need no reconstruction.
+  if (from_flight && distance > NearDepth) {
+    memset(view, 0, sizeof view);
+    for (int x = 0; x < PanelWidth; x++) horizon[x] = WireHeight;
+    for (int i = 0; i < VisibleRows; i++) {
+      int row = (front + i) % Rows;
+      project_row(horizon, (const Byte*)heights, row * Span, Rows * Span - 1,
+                  track[row] & ((Span << 9) - 1), eye * 32,
+                  0xff00 / (NearDepth + i * RowSpacing));
+    }
+    memcpy(ground, view, sizeof view);
+  }
   for (int x = 0; x < PanelWidth; x++) skyline[x] = ViewHeight - 1;
-  int z = NearDepth, fraction = 0;
+  // $1cd96 leaves $1ce8a intact, even between landings.
+  static int fraction;
+  int z = NearDepth;
   for (int r = 0; r < VisibleRows - 1; r++) {
     Byte slices[RowSpacing][PanelWidth];
     // $1cb44 doubles the stride for distant pairs. Each pair still
@@ -626,7 +667,8 @@ void landing_prepare(bool from_flight) {
 }
 
 void landing_draw(uint32_t* dst) {
-  static const uint32_t ink[16] = {0xff000000, [8] = 0xffff6d00, 0xff24246d,
+  static const uint32_t ink[16] = {0xff000000, 0xff0048ff,       0xff0091ff,
+                                   0xffff0000, [8] = 0xffff6d00, 0xff24246d,
                                    0xff244891, 0xff2448da,       0xff6d6dda,
                                    0xff6d91b6, 0xff6db6da,       0xffffffff};
   probe_frame(dst);
@@ -638,6 +680,10 @@ void landing_draw(uint32_t* dst) {
 // Hatari steering scene. Compare every terrain byte and the state at
 // $1bf66 on each of the first 120 manual updates, including a collision.
 static bool flight_replay(void) {
+  seed = 0x1234;
+  exposure = 0;
+  heading = 0;
+  aim_x = AimLeft;
   galaxy.position = 0x29ba;
   galaxy.status = 16;
   launch_probe();
@@ -683,6 +729,25 @@ static bool flight_replay(void) {
   fly_probe(158, 78, 0);
   if (speed != 1 || distance != 7) return false;
 
+  // The original 101/30 recording ended at $ffd41000. The next
+  // launch at 196/26 kept $1000 through the first descent turn.
+  galaxy.position = 0x1ac4;
+  aim_x = AimLeft;
+  heading = 0xffd41000u >> 7;
+  launch_probe();
+  for (int i = 0; i < 64; i++)
+    if (fly_probe(158, 134, 0)) return false;
+  if (heading * 128u != 0xfffe5800u) return false;
+  aim_x = 108;
+  exposure = 5;
+  heading = 0;
+  launch_probe();
+  fly_probe(158, 134, 0);
+  if (heading * 128u != 0xffff3800u) return false;
+  for (int i = 1; i < 63; i++) fly_probe(158, 134, 0);
+  if (warning != 45) return false;
+
+  galaxy.position = 0x29ba;
   launch_probe();
   heading = 64u << 9;
   skip_to_landing();

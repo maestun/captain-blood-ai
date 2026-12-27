@@ -3,3 +3,6 @@ data/
 ref/
 .DS_Store
 BLOOD.CPT
+
+__pycache__/
+mods/

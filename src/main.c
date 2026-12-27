@@ -271,7 +271,38 @@ static void update_hand(void) {
   }
 }
 
+// $1936e steps once per audible icon. $193b8 performs one final
+// step even for the empty reply that returns control to the editor.
+static Byte speech_slots[PhraseSlots];
+static unsigned speech_next, speech_length;
+static bool speech_pending;
+
+static void start_speech(bool greeting) {
+  speech_length = answered ? expand_phrase(&answer, speech_slots) : 0;
+  if (speech_length > LineTokens) speech_length = LineTokens;
+  speech_next = 0;
+  speech_pending = true;
+  last_spoken = -1;
+  speak(answered ? &answer : NULL, greeting);
+}
+
+static void advance_speech(int slot) {
+  if (!speech_pending || slot < -1) return;
+  while (speech_next < speech_length &&
+         (slot < 0 || speech_next <= (unsigned)slot)) {
+    unsigned icon = speech_slots[speech_next++];
+    if (icon >= FirstIconSlot && icon < FirstIconSlot + Icons)
+      contact_portrait_step(true);
+  }
+  last_spoken = slot;
+  if (slot < 0) {
+    contact_portrait_step(true);
+    speech_pending = false;
+  }
+}
+
 static void respond(bool greeting) {
+  if (!greeting) advance_speech(-1);
   if (contact_finished()) {
     page = Orbit;
     return;
@@ -281,20 +312,20 @@ static void respond(bool greeting) {
     page = Orbit;
     return;
   }
-  speak(answered ? &answer : NULL, greeting);
+  start_speech(greeting);
   if (!answered) {
     ui.length = ui.cursor = 0;
     memset(ui.message, 0, sizeof ui.message);
   }
-  last_spoken = -1;
 }
 
 static void start_contact(void) {
   if (!contact_begin()) return;
   if (page != Flight) landing_prepare(false);
   page = Contact;
-  reset_animation();
-  frame = 0;
+  navigation(pixels, false, 59);
+  landing_draw(pixels);
+  contact_portrait_start(pixels, galaxy.resident / SitesPerBank);
   contact_start = SDL_GetTicks();
   idle_at = contact_start + 120;
   ui = (Upcom){0};
@@ -306,10 +337,37 @@ static void start_contact(void) {
 }
 
 static void finish_landing(void) {
+  audio_stop();
   flight_result = 1;
   remember_landing();
   landing_prepare(true);
   start_contact();
+}
+
+static void advance_flight(Uint32 now, int throttle) {
+  if (now - flight_tick > 200) flight_tick = now - 200;
+  while (!flight_result && now - flight_tick >= FlightStepMs) {
+    flight_tick += FlightStepMs;
+    int mouse = mouse_throttle();
+    flight_result = fly_probe(steer_x, steer_y, mouse ? mouse : throttle);
+    if (flight_result > 0)
+      finish_landing();
+    else if (flight_result < 0) {
+      flight_tick = now;
+      probe_loss(0);
+    }
+  }
+}
+
+static void advance_contact_idle(Uint32 now) {
+  if (page != Contact) return;
+  advance_speech(speaking_slot());
+  // $18e5a tests the timer only after the blocking speech routine
+  // returns. A long utterance causes one expiry, not a backlog.
+  if (!speech_pending && !contact_finished() && (Sint32)(now - idle_at) >= 0) {
+    idle_at = now + 20 * (6 + (game_word() & 15));
+    contact_portrait_step(false);
+  }
 }
 
 static const char* notice;
@@ -397,27 +455,32 @@ static void draw_transfer(unsigned tick) {
   }
 }
 
+static void restore_game(const char* path, Uint32 now) {
+  unsigned seconds;
+  if (!load_game(path, &seconds)) {
+    notify("Cannot load BLOOD.CPT");
+    return;
+  }
+  page = Bridge;
+  panel_start = now;
+  game_start = now - seconds * 1000u;
+  jump_start = now;
+  jumping = false;
+  begin_approach(galaxy.position, false);
+  actor = galaxy.resident >= 0 ? galaxy.resident / SitesPerBank : 0;
+  frame = length = 0;
+  current = -1;
+  seek(1);
+  notify("Loaded BLOOD.CPT");
+}
+
 static void cockpit(int key) {
   Uint32 now = SDL_GetTicks();
   unsigned seconds = (now - game_start) / 1000;
   bool confirmed = key == confirm_key && now - notice_start < 4000;
   confirm_key = 0;
   if (key == SDLK_F9) {
-    if (!load_game("BLOOD.CPT", &seconds)) {
-      notify("Cannot load BLOOD.CPT");
-      return;
-    }
-    page = Bridge;
-    panel_start = now;
-    game_start = now - seconds * 1000u;
-    jump_start = now;
-    jumping = false;
-    begin_approach(galaxy.position, false);
-    actor = galaxy.resident >= 0 ? galaxy.resident / SitesPerBank : 0;
-    frame = length = 0;
-    current = -1;
-    seek(1);
-    notify("Loaded BLOOD.CPT");
+    restore_game("BLOOD.CPT", now);
     return;
   }
   if (jumping && now - jump_start < ArrivalMs) return;
@@ -712,8 +775,8 @@ static void contact_input(const SDL_Event* e) {
   if (e->type == SDL_KEYDOWN) {
     int key = e->key.keysym.sym;
     if (key == SDLK_r && answered && !e->key.repeat) {
-      last_spoken = -1;
-      speak(&answer, false);
+      advance_speech(-1);
+      start_speech(false);
     }
     if (key == SDLK_t) {
       pickup();
@@ -808,9 +871,7 @@ static void draw_contact(char* title, size_t capacity) {
   unsigned bank = galaxy.resident / SitesPerBank;
   navigation(pixels, false, 59);
   landing_draw(pixels);
-  int spoken = speaking_slot();
-  // $1936e advances once per spoken symbol and $193b8 once more
-  // when the final fragment completes. Idle intervals follow $18e66.
+  int spoken = last_spoken;
   Uint32 now = SDL_GetTicks();
   if (scroll_direction) {
     Uint32 steps = (now - scroll_tick) / 20;
@@ -820,14 +881,7 @@ static void draw_contact(char* title, size_t capacity) {
       scroll_tick += steps * 20;
     }
   }
-  bool talking = spoken >= 0 || last_spoken >= 0;
-  if ((talking && last_spoken != spoken) ||
-      (!talking && (Sint32)(now - idle_at) >= 0)) {
-    frame++;
-    idle_at = now + 20 * (5 + ((frame * 13u + bank) & 15));
-  }
-  animate(pixels, bank, false, frame, talking);
-  last_spoken = spoken;
+  contact_portrait_draw(pixels);
   // $18dfc starts at 8 and $18e1c reloads 16 after underflow.
   // The transmitter alternates only while a continuation is pending.
   unsigned vbl = (now - contact_start) / 20;
@@ -941,7 +995,7 @@ static void draw_orbit(unsigned ticks, unsigned controls) {
 
 static void draw(SDL_Window* window, SDL_Renderer* renderer,
                  SDL_Texture* texture) {
-  char title[1024] = "Captain Blood | Click or press a key to begin";
+  char title[1024] = "Captain Blood";
   static int cursor = -1;
   int visible = page == Title || page == Vocabulary || page == Portraits;
   if (visible != cursor) {
@@ -949,7 +1003,7 @@ static void draw(SDL_Window* window, SDL_Renderer* renderer,
     cursor = visible;
   }
   if (page == Title) {
-    title_screen(pixels, (SDL_GetTicks() / 800) % 2 == 0);
+    title_screen(pixels, SDL_GetTicks() - game_start);
   } else if (page == Languages) {
     language_screen(pixels);
     snprintf(title, sizeof title,
@@ -1130,7 +1184,7 @@ static int upcom_test(void) {
   // Hatari voice and upcom scenes. The ST stores slot numbers, the
   // editor stores vocabulary IDs. Include the hand in all three frames.
   galaxy.resident = 8;
-  contact_seed(12345);
+  game_seed(12345);
   if (!contact_begin()) return 1;
   page = Contact;
   ui = (Upcom){0};
@@ -1245,6 +1299,33 @@ static int upcom_test(void) {
 }
 
 static int presentation_test(void) {
+  // The prompt stays hidden across the entire cycle. The first BLOOD_I
+  // image is the unmodified gray alien panel at full brightness.
+  title_screen(pixels, 0);
+  uint32_t credits = frame_hash();
+  for (int i = 0; i < W * H; i++)
+    if (pixels[i] == 0xffb60000) return 1;
+  title_screen(pixels, 30280);
+  for (int i = 0; i < W * H; i++)
+    if (pixels[i] != 0xff000000) return 1;
+  title_screen(pixels, 31000);
+  if (frame_hash() != 0xdb241fb3u) return 1;
+  title_screen(pixels, 57000);
+  if (frame_hash() != credits) return 1;
+  title_screen(pixels, 82000);
+  if (frame_hash() != 0xdb241fb3u) return 1;
+  puts("Title credits, palette fade and returning alien panel passed");
+
+  // VBL 10600. The saved screen address $7f338 and shift 14 locate
+  // the last rendered hand at (126,184), before the next IKBD packet.
+  Galaxy previous = galaxy;
+  galaxy.position = galaxy.target = 0x26e0;
+  navigation(pixels, true, 59);
+  arm_draw(pixels, 126, 184, 12, true, false, 0);
+  galaxy = previous;
+  if (frame_hash() != 0x83d30723) return 1;
+  puts("Complete map and hand frame passed");
+
   // Hatari arm scene, VBL 9510..9522. The bottom two scan lines
   // of the orbital viewport under the raised fingertip are black.
   static const uint32_t expected[] = {
@@ -1327,6 +1408,20 @@ static int presentation_test(void) {
 // Native regression frames at the destination in ref/captain_blood_10.gif.
 // These fix the phase and camera explicitly, independent of SDL timing.
 static bool graphics_test(void) {
+  // $1b3e8, immediately after the optional longitude and latitude warps.
+  static const struct {
+    uint16_t position;
+    uint32_t hash;
+  } grids[] = {{0x1522, 0x6e7ba65e}, {0x1523, 0xd589d43b}, {0x1526, 0x17b503d5},
+               {0x1530, 0xf43f8aee}, {0x1544, 0x369ebc31}, {0x154c, 0xd6a6d6d7},
+               {0x29ba, 0x64d53d7d}};
+  for (unsigned i = 0; i < sizeof grids / sizeof grids[0]; i++) {
+    const Byte* grid = planet_generate(grids[i].position);
+    uint32_t hash = 0;
+    for (int j = 0; j < 256 * 64; j++) hash = hash * 31 + grid[j];
+    if (hash != grids[i].hash) return false;
+  }
+  puts("Seven Pocketsoft planet grids passed");
   Galaxy saved = galaxy;
   galaxy = (Galaxy){
       .position = 0x432d, .target = 0x432d, .resident = -1, .passenger = -1};
@@ -1342,6 +1437,11 @@ static bool graphics_test(void) {
     draw_orbit(t, 0x1c0);
     if (expected[t] && frame_hash() != expected[t]) return false;
   }
+  begin_approach(galaxy.position, true);
+  navigation(pixels, false, 59);
+  draw_orbit(ArrivalTicks, 0x1c0);
+  if (frame_hash() != expected[ArrivalTicks]) return false;
+  puts("Jump starfield matches after dropped frames");
   launch_probe();
   skip_to_landing();
   landing_prepare(true);
@@ -1349,10 +1449,34 @@ static bool graphics_test(void) {
   cockpit_buttons(pixels, 0);
   landing_draw(pixels);
   galaxy = saved;
-  return frame_hash() == 0x731bf25a;
+  return frame_hash() == 0x3d1a90d4;
+}
+
+// Replay the same EmuTOS timer seed as the arm capture. Compare all
+// 256 bytes of the site table, then verify the next XBIOS result.
+static bool world_sequence_test(void) {
+  Galaxy saved = galaxy;
+  game_seed(0x535f535f);
+  if (!generate_world(game_word)) return false;
+  uint32_t hash = 0;
+  for (int i = 0; i < SiteCount; i++)
+    for (int j = 0; j < 2; j++) {
+      uint16_t p = galaxy.site[i][j];
+      hash = hash * 31 + (p >> 8);
+      hash = hash * 31 + (p & 255);
+    }
+  bool ok =
+      hash == 0xc94b79ba && galaxy.position == 0x26e0 && game_word() == 0x096d;
+  galaxy = saved;
+  return ok;
 }
 
 static int test(void) {
+  if (!world_sequence_test()) {
+    fprintf(stderr, "XBIOS world replay failed\n");
+    return 1;
+  }
+  puts("XBIOS world and next random word passed");
   if (!graphics_test()) {
     fprintf(stderr, "Map, jump, orbit or landing frame mismatch\n");
     return 1;
@@ -1363,7 +1487,7 @@ static int test(void) {
     return 1;
   }
   if (clock_test() || audio_test() || dialogue_test() || state_test() ||
-      contact_test())
+      world_test() || contact_test())
     return 1;
   if (flight_test()) {
     fprintf(stderr, "Flight replay failed\n");
@@ -1470,7 +1594,6 @@ static int test(void) {
          !matches(records, (Byte[]){77, 83}, 2);
 }
 
-static int host_word(void) { return rand() & 65535; }
 static int trace_word(void) {
   unsigned n;
   return scanf("%x", &n) == 1 ? (int)(n & 65535) : -1;
@@ -1478,6 +1601,7 @@ static int trace_word(void) {
 
 int main(int argc, char** argv) {
   const char *mode = NULL, *dir = NULL;
+  uint32_t seed = (uint16_t)time(NULL);
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
     if (!strcmp(arg, "--skip-intro"))
@@ -1486,9 +1610,21 @@ int main(int argc, char** argv) {
       skip_flight = true;
     else if (!strcmp(arg, "--god-mode"))
       god_mode = true;
-    else if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+    else if (!strcmp(arg, "--seed")) {
+      const char* value = argv[++i];
+      char* end;
+      unsigned long word = value ? strtoul(value, &end, 16) : 0;
+      if (!value || !*value || *end || word > UINT16_MAX ||
+          strspn(value, "0123456789abcdefABCDEF") != strlen(value)) {
+        fprintf(stderr,
+                "--seed expects a hexadecimal timer word (0000-ffff)\n");
+        return 2;
+      }
+      seed = word;
+    } else if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
       puts(
           "Usage: blood [options] [mode] [data-directory]\n"
+          "  --seed HEX     Set the galaxy timer word (0000-ffff)\n"
           "  --skip-intro   Start in orbit with English selected\n"
           "  --skip-flight  Land immediately when launching a probe\n"
           "  --god-mode     Disable hand tremor without changing game time\n"
@@ -1539,15 +1675,15 @@ int main(int argc, char** argv) {
       printf("%04x %04x\n", galaxy.site[i][0], galaxy.site[i][1]);
     return 0;
   }
-  srand((unsigned)time(NULL));
-  if (!generate_world(host_word)) return 1;
+  // EmuTOS initializes Random from two copies of a timer word.
+  game_seed(seed * 0x10001u);
+  if (!generate_world(game_word)) return 1;
   actor = galaxy.resident / SitesPerBank;
   begin_approach(galaxy.position, false);
   if (!strcmp(mode, "--test")) {
     if (!load_title_audio(dir ? dir : "data")) return 1;
     return test();
   }
-  contact_seed((uint32_t)rand());
   if (!strcmp(mode, "--dump")) {
     for (int i = 0; i < count; i++) {
       Record r = records[i];
@@ -1734,6 +1870,7 @@ int main(int argc, char** argv) {
     }
   } else
     for (;;) {
+      advance_contact_idle(SDL_GetTicks());
       if (transferring()) advance_transfer(SDL_GetTicks());
       if (page == Destruction && SDL_GetTicks() - destruction_start >= 904 * 20)
         page = Orbit;
@@ -1770,18 +1907,7 @@ int main(int argc, char** argv) {
         Uint32 now = SDL_GetTicks();
         const Uint8* keys = SDL_GetKeyboardState(NULL);
         int throttle = keys[SDL_SCANCODE_UP] - keys[SDL_SCANCODE_DOWN];
-        if (now - flight_tick > 200) flight_tick = now - 200;
-        while (!flight_result && now - flight_tick >= FlightStepMs) {
-          flight_tick += FlightStepMs;
-          int mouse = mouse_throttle();
-          flight_result = fly_probe(steer_x, steer_y, mouse ? mouse : throttle);
-          if (flight_result > 0)
-            finish_landing();
-          else if (flight_result < 0) {
-            flight_tick = now;
-            probe_loss(0);
-          }
-        }
+        advance_flight(now, throttle);
       }
       if (playing) {
         Uint32 now = SDL_GetTicks();

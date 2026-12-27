@@ -1,5 +1,6 @@
 #include "blood.h"
 #include <string.h>
+#include <stdio.h>
 
 Galaxy galaxy;
 
@@ -16,7 +17,8 @@ void arrive(void) {
       g->ruined = true;
       return;
     }
-    if (i == g->passenger) continue;
+    // $1b054 records the site even when its occupant is aboard. Its
+    // status still controls detection on the approach to this planet.
     g->resident = i;
     break;
   }
@@ -203,8 +205,10 @@ bool board(void) {
   galaxy.passenger = galaxy.resident;
   site_bit(galaxy.passenger, 2, false);
   galaxy.bonus = (story[0] & 32) ? 60 * ClockMinute : 0;
+  // $18af0 refreshes the site flags before clearing the resident.
+  // The cockpit retains that word at $16b4e until the next arrival.
+  galaxy.status = site_status(galaxy.passenger);
   galaxy.resident = -1;
-  galaxy.status = 0;
   // $18b82 checks bit 999 after transport. $18980 loads the special
   // cockpit picture, frees the passenger slot and removes the deadline.
   if (story[124] & 128) {
@@ -259,4 +263,120 @@ bool destroy_planet(void) {
   galaxy.ruined = true;
   galaxy.status = 0;
   return true;
+}
+
+static void test_site_status(int site, unsigned status) {
+  unsigned bit = FirstSiteBit + BitsPerSite * site;
+  for (unsigned i = 0; i < BitsPerSite; i++) {
+    unsigned at = bit + i;
+    Byte mask = 1u << (at % 8);
+    if (status & (1u << i))
+      story[at / 8] |= mask;
+    else
+      story[at / 8] &= (Byte)~mask;
+  }
+}
+
+int world_test(void) {
+  Galaxy saved = galaxy;
+  Byte saved_story[StoryBytes];
+  memcpy(saved_story, story, sizeof saved_story);
+  Galaxy* g = &galaxy;
+  *g = (Galaxy){.resident = -1,
+                .passenger = -1,
+                .first = 0,
+                .position = 0x2000,
+                .target = 0x2000,
+                .deadline = 100};
+
+  // The starting resident follows the first jump to an otherwise empty
+  // intact site and updates both current and home coordinates.
+  for (int i = 0; i < SiteCount; i++)
+    g->site[i][0] = g->site[i][1] = 0x3000 + i * 4;
+  g->site[0][0] = g->site[0][1] = g->position;
+  g->target = 0x2222;
+  if (!travel() || g->resident != 0 || g->site[0][0] != 0x2222 ||
+      g->site[0][1] != 0x2222)
+    goto fail;
+  g->first = -1;  // The first conversation ends the special follow behavior.
+
+  // Wanted-site state clears away from home and returns when unloaded home.
+  g->resident = 2;
+  g->passenger = -1;
+  g->site[2][0] = 0x2345;
+  g->site[2][1] = 0x3456;
+  test_site_status(2, 0x1f);
+  story[0] = 0x60;
+  if (!board() || g->passenger != 2 || g->status != 0x1b || (site_status(2) & 4)) goto fail;
+  g->target = 0x4567;
+  if (!travel() || g->resident >= 0 || !unload() || g->site[2][0] != 0x4567 ||
+      g->site[2][1] != 0x3456 || (site_status(2) & 4))
+    goto fail;
+  if (!board()) goto fail;
+  g->target = g->site[2][1];
+  if (!travel() || !unload() || g->site[2][0] != 0x3456 ||
+      !(site_status(2) & 4))
+    goto fail;
+
+  // Each boarding consumes exactly one bonus. A second pickup earns a
+  // second credit without retaining the first passenger or bonus.
+  g->resident = 3;
+  g->passenger = -1;
+  g->deadline = 100;
+  story[0] = 0x60;
+  if (!board() || g->bonus != 6000 || !disintegrate() || g->deadline != 6100 ||
+      g->bonus)
+    goto fail;
+  g->resident = 4;
+  g->passenger = -1;
+  story[0] = 0x60;
+  if (!board() || !disintegrate() || g->deadline != 12100 || g->bonus)
+    goto fail;
+
+  // The 128-entry landing list overwrites the oldest coordinate on wrap.
+  g->ruined = false;
+  g->visited_next = 0;
+  memset(g->visited, 0xff, sizeof g->visited);
+  for (unsigned i = 1; i <= HistoryLength + 1; i++) {
+    g->position = i;
+    remember_landing();
+  }
+  g->position = 1;
+  if (visited() || g->visited_next != 1) goto fail;
+  g->position = HistoryLength + 1;
+  if (!visited() || g->visited[0] != HistoryLength + 1) goto fail;
+
+  // Empty-world destruction wraps its own history independently and
+  // clears only the first ten destruction progress bits.
+  g->resident = -1;
+  g->destroyed_next = 0;
+  g->destruction_count = 0;
+  memset(g->destroyed, 0xff, sizeof g->destroyed);
+  memset(story, 0xff, sizeof story);
+  for (unsigned i = 1; i <= HistoryLength + 1; i++) {
+    g->position = 0x1000 + i;
+    g->ruined = false;
+    if (!destroy_planet()) goto fail;
+    if (i <= 10) {
+      unsigned bit = 39 + i;
+      if (story[bit / 8] & (1u << (bit % 8))) goto fail;
+    }
+  }
+  if (g->destroyed_next != 1 ||
+      g->destroyed[0] != (0x1000 + HistoryLength + 1 | RuinedFlag) ||
+      g->destroyed[1] != (0x1002 | RuinedFlag) ||
+      g->destruction_count != HistoryLength + 1)
+    goto fail;
+
+  galaxy = saved;
+  memcpy(story, saved_story, sizeof saved_story);
+  puts(
+      "First resident, wanted coordinates, bonuses and wrapped histories "
+      "passed");
+  return 0;
+
+fail:
+  galaxy = saved;
+  memcpy(story, saved_story, sizeof saved_story);
+  return 1;
 }

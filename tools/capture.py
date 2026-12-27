@@ -6,49 +6,73 @@ import struct
 from pathlib import Path
 import subprocess
 import time
+from hatari_reference import auto_disk, flight_packets, verify_landing
 
 root = Path(__file__).resolve().parents[1]
+encounters=('sinox','sinox-return','duplicate','tromps')
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--scene', choices=['arm','bridge','destroy','reference','scanner','flight','steering','probe-loss','contact','voice','portrait','transfer','disintegrate','upcom','save','restore'], default='reference')
+parser.add_argument('--scene', choices=['landing','title','terrain','arm','bridge','destroy','reference',*encounters,'scanner','flight','steering','probe-loss','probe-audio','contact','voice','portrait','transfer','disintegrate','upcom','save','restore'], default='reference')
 parser.add_argument('--state',type=Path,help='4096-byte CPT for the restore scene')
+parser.add_argument('--position',choices=['1e65','1ac4','432d','397e','7095','616f','360f'],default='1e65',
+                    help='packed planet coordinate for landing replay')
 args=parser.parse_args()
 scene=args.scene
-out = root / 'build' / scene
+out = root / 'build' / (scene+'-'+args.position if scene=='landing' else scene)
 out.mkdir(parents=True, exist_ok=True)
-disk = (root / 'data/captain_blood_pocketsoft.stx').read_bytes()
-
-# Launch before AES allocates the desktop. Track records on this particular
-# STX have a 176-byte header and nine consecutive sectors through track 157.
-def sector(i):
-    return 176 + (i // 9)*4768 + 512*(i % 9)
-
-def directory(name, cluster):
-    return name.ljust(11, b' ') + b'\x10' + bytes(14) + cluster.to_bytes(2,'little') + bytes(4)
-
-def auto_disk():
-    image = bytearray(disk)
-    base = sector(7)
-    prg = image[base+128:base+160]
-    if len(image)!=793456 or prg[:11]!=b'BLOOD   PRG' or image[base+416]:
-        raise ValueError('Expected Pocketsoft STX directory')
-    for fat in (1,4):
-        p = sector(fat+1)+238  # even FAT12 cluster 500
-        assert image[p:p+2]==bytes(2)
-        image[p:p+2]=b'\xff\x0f'
-    image[base+416:base+448]=directory(b'AUTO',500)
-    p=sector(14+(500-2)*2)
-    image[p:p+512]=directory(b'.',500)+directory(b'..',0)+prg+bytes(416)
-    (out/'auto.stx').write_bytes(image)
-
-auto_disk()
+auto_disk(root, out)
 (out/'rng.ini').write_text('e d0\n')
 commands=[]
 ticks=[3110,6200,6350,9300]
 events=[(3110,'keypress 57'),(6350,'doubleclick')]
-if scene!='reference':
+if scene=='title':
+    # No key or button events. Record the original title cue and the
+    # actual shifter changes, rather than estimating from screenshots.
+    ticks=[1000,2000,3600,5100,6700]
+    events=[]
+    (out/'panel.ini').write_text('e VBL\nm b $1658a-$1658e\n')
+    (out/'start.ini').write_text('e VBL\n')
+elif scene!='reference':
     ticks.extend([9600,10000])
     if scene not in ('save','restore','arm','bridge','destroy'): events.append((9600,'doubleclick'))
     (out/'10000.bin').unlink(missing_ok=True)
+if scene=='terrain':
+    # Exercise all four subdivision levels and both signs of each warp.
+    positions=(0x1522,0x1523,0x1526,0x1530,0x1544,0x154c,0x29ba)
+    events=events[:2]
+    ticks.extend([11000,13000])
+    for i,pos in enumerate(positions):
+        (out/f'planet{i}.ini').write_text(
+            f'w $16b4a {pos>>8} {pos&255}\nb pc = $1b3e8 :once :trace :file grid{i}.ini\n')
+        grid=f'savebin grid{i}.bin $70000 $4000\n'
+        if i+1<len(positions):
+            grid+=f'b pc = $1b1ec :once :trace :file planet{i+1}.ini\nr pc=$1b1ec\n'
+        (out/f'grid{i}.ini').write_text(grid)
+        (out/f'grid{i}.bin').unlink(missing_ok=True)
+if scene=='landing':
+    ticks.extend([13000,15500])
+    # Supply IKBD packets, leaving the collision, steering and final bend
+    # counters entirely under the original flight routine's control.
+    position=int(args.position,16)
+    guarded=args.position not in ('1e65','432d')
+    for section in (root/'tools/flight_inputs.txt').read_text().split('0 0 0\n'):
+        header,*moves=section.splitlines()
+        coordinate,count,*expected=header.split()
+        if coordinate==args.position:
+            break
+    count=int(count)
+    expected=tuple(int(h,16) for h in expected)
+    changes={t:(x,y) for t,x,y in (map(int,row.split()) for row in moves)}
+    (out/'terrain.ini').write_text(f'w $1ac44 0 0 {position>>8} {position&255}\n')
+    (out/'guard.ini').write_text(f'w $16b4e 0 {16 if guarded else 0}\n')
+    (out/'manual.ini').write_text('b pc = $1799c :once :trace :file input64.ini\n'
+        'b pc = $1bf66 :trace :file step.ini\n'
+        'b pc = $1bf94 :once :trace :file landed.ini\n')
+    (out/'landed.bin').unlink(missing_ok=True)
+    (out/'step.ini').write_text('m b $1c2b0-$1c2df\n')
+    (out/'sky.ini').write_text('savebin sky.bin $78000 $7d00\n')
+    (out/'sky.bin').unlink(missing_ok=True)
+    (out/'landed.ini').write_text('e VBL\nsavebin landed.bin $0 $100000\nb pc = $1bf98 :once :trace :file sky.ini\n')
+    flight_packets(out, count, changes)
 if scene in ('steering','probe-loss'):
     ticks.extend([10500,11000])
     # Pin the flight generator coordinate before $1bc7a. Leave the game
@@ -56,6 +80,18 @@ if scene in ('steering','probe-loss'):
     # packet after descent, recording terrain and every manual update.
     (out/'terrain.ini').write_text('w $1ac44 0 0 41 186\n')
     (out/'guard.ini').write_text('w $1c2da 0 160\n')
+if scene=='probe-audio':
+    # Change only the speed word at the packet handler, once per packet.
+    # Restore cruise speed before the forced touchdown used by contact.
+    ticks.append(11000)
+    (out/'finish.ini').write_text('w $1c736 $ff $ff\n')
+    for speed in range(23):
+        commands_for_speed=[f'w $1c2ba 0 {speed}']
+        if speed<22:
+            # Rearm after the write so a new breakpoint cannot fire on the same instruction.
+            commands_for_speed.append(f'b pc = $17a7e :once :trace :file next{speed}.ini')
+            (out/f'next{speed}.ini').write_text(f'b pc = $1799c :once :trace :file speed{speed+1}.ini\n')
+        (out/f'speed{speed}.ini').write_text('\n'.join(commands_for_speed)+'\n')
 if scene=='probe-loss':
     (out/'manual.ini').write_text('b pc = $1bfe8 :trace :file lost.ini\n')
     (out/'lost.ini').write_text('e VBL\nsavebin lost.bin $76000 $1fc0\n')
@@ -95,13 +131,64 @@ if scene=='save':
     (out/'choose-save.ini').write_text('r d0=$1f4\n')
     (out/'state.ini').write_text('savebin original.cpt $70000 $1000\nsavebin state.bin $0 $100000\n')
     (out/'original.cpt').unlink(missing_ok=True)
-if scene in ('contact','voice','portrait','transfer','disintegrate','upcom'):
+if scene in ('contact','voice','portrait','transfer','disintegrate','upcom',*encounters):
     # Research shortcut: signal the end of the canyon to the original
     # flight loop. All contact selection and dialogue run in the ST game.
     (out/'finish.ini').write_text('w $1c736 $ff $ff\n')
     ticks.extend([11000,13000])
+    if scene in encounters: ticks.append(15000)
     for tick in (11000,13000):
         (out/f'{tick}.bin').unlink(missing_ok=True)
+if scene in encounters:
+    # Isolate a late encounter after the shared forced landing. The original
+    # sets the session bits, finds the bank and decodes each continuation.
+    if scene=='sinox':
+        # Second SINOX, code already accepted (603), first SINOX alive (280).
+        setup=['w $16b4c 0 148','w $62b7b 8']
+        (out/'alert.ini').write_text('w $62b30 $84\n')
+        setup.append('b pc = $1987a :once :trace :file alert.ini')
+    elif scene=='sinox-return':
+        # First SINOX with bit 600 and code 603. Clear 103 and set 420
+        # to take the less common $4a31 branch instead of $4a10.
+        # Set the four Antennas away from home (302, 307, 312, 317 clear).
+        setup=['w $16b4c 0 144','w $62b7b 9','w $62b3c $70','w $62b64 $1f',
+               'w $62b55 $bf $d6 $5a']
+    elif scene=='tromps':
+        setup=['w $16b4c 0 192','b pc = $1987a :once :trace :file alert.ini',
+               'b pc = $1982a && a5 = $66249 :trace :file raw.ini',
+               'b pc = $19b40 && a5 = $66249 :trace :file skip.ini',
+               'b pc = $19a60 && a5 = $66249 :trace :file match.ini']
+        (out/'alert.ini').write_text('w $62b30 2\n')
+        (out/'raw.ini').write_text('e a5\n')
+        (out/'skip.ini').write_text('e a5\n')
+        (out/'match.ini').write_text('e a5\n')
+    else:
+        # After boarding and disintegrating #1-3, their alive and home
+        # bits are clear. #1 granted bit 990. #4 is still at home.
+        setup=['w $16b4c 0 252','w $62b62 $5a $eb $0f','w $62bab $40']
+    setup+=['savebin before.bin $16b52 $100',
+            'b pc = $195ec :trace :file reply.ini',
+            'b pc = $195ec && ($197de).b = 1 :trace :file continue.ini']
+    if scene!='sinox':
+        # Re-enter the original session initializer after the opening call
+        # returns. Retain the story table and both position words per site.
+        setup.append('b pc = $18dfc :once :trace :file return.ini')
+        revisit=['savebin first.bin $62b30 $100']
+        if scene=='duplicate':
+            # Simulate pickup and disintegration of #4, then visit slot #1.
+            revisit+=['w $62b63 $6b $0d','w $16b4c 0 240']
+        if scene=='tromps':
+            revisit.append('b pc = $1987a :once :trace :file alert-on.ini')
+            (out/'alert-on.ini').write_text('w $62b30 $82\n')
+        (out/'return.ini').write_text('\n'.join(revisit+['r pc=$18c3e'])+'\n')
+        (out/'first.bin').unlink(missing_ok=True)
+    (out/'encounter.ini').write_text('\n'.join(setup)+'\n')
+    (out/'reply.ini').write_text('m b $197ca-$197ce\nm b $19800-$19810\n'
+        'savebin flags.bin $62b30 $100\nsavebin after.bin $16b52 $100\n')
+    # Advance via the transmitter continuation path without waiting for speech.
+    (out/'continue.ini').write_text('r pc=$195d4\n')
+    for name in ('before.bin','flags.bin','after.bin'):
+        (out/name).unlink(missing_ok=True)
 if scene=='portrait':
     (out/'buggol.ini').write_text('r d0=$10\n')
     (out/'actor.ini').write_text('b pc = $17044 :trace :file cursor.ini\n')
@@ -151,6 +238,11 @@ for tick in ticks:
         x,y=clicks[tick]
         (out/f'move{tick}.ini').write_text(f'w $1792e {x>>8} {x&255} 0 {y}\n')
         commands.append(f'b VBL = {tick-25} :once :trace :file move{tick}.ini')
+    if scene=='title' and tick==1000:
+        script+=['b pc = $167be :once :trace :file start.ini',
+                 'b pc = $16606 :trace :file panel.ini']
+    if scene=='terrain' and tick==6200:
+        script.append('b pc = $1b1ec :once :trace :file planet0.ini')
     if tick==6200:
         # Put the pointer on English before sending a button event.
         script+=['w $17930 $00 $64','b pc = $1697c :trace :file rng.ini',
@@ -159,8 +251,18 @@ for tick in ticks:
             script[-1]='b pc = $169b6 :once :trace :file buggol.ini'
         if scene in ('voice','transfer','disintegrate','upcom'):
             script[-1]='b pc = $169b6 :once :trace :file migrax.ini'
-    if tick==9300 and scene in ('steering','probe-loss'):
+    if tick==9300 and scene in ('steering','probe-loss','probe-audio'):
+        # Log the IKBD channel writes and the separate mixer/envelope programs.
+        (out/'probe-psg.ini').write_text('e VBL\nm b $17a82-$17a8e\nm b $1c2ba-$1c2bc\n')
+        (out/'mixer.ini').write_text('e VBL\ne a0\n')
+        script+=['b pc = $17a74 :trace :file probe-psg.ini',
+                 'b pc = $171ce :trace :file mixer.ini']
+        if scene=='probe-audio':
+            script+=['b pc = $1799c :once :trace :file speed0.ini',
+                     'b pc = $1bf6e :once :trace :file finish.ini']
+    if tick==9300 and scene in ('steering','probe-loss','landing'):
         script+=['b pc = $1bc7a :once :trace :file terrain.ini',
+                 'b pc = $1bd36 :once :trace :file guard.ini' if scene=='landing' else
                  'b pc = $1bd4e :once :trace :file guard.ini',
                  'b pc = $1be6a :once :trace :file manual.ini']
     if tick==9300:
@@ -175,8 +277,10 @@ for tick in ticks:
                 script+=['b pc = $18330 :once :trace :file choose-save.ini',
                          'b pc = $1843c :once :trace :file state.ini']
             script.append('w $1792e $00 '+pointer)
-        if scene in ('contact','voice','portrait','transfer','disintegrate','upcom'):
+        if scene in ('contact','voice','portrait','transfer','disintegrate','upcom',*encounters):
             script.append('b pc = $1bf6e :once :trace :file finish.ini')
+        if scene in encounters:
+            script.append('b pc = $18c3e :once :trace :file encounter.ini')
         if scene=='portrait':
             script.append('b pc = $18dd0 :once :trace :file actor.ini')
         if scene=='voice':
@@ -251,9 +355,10 @@ with (out/'trace.log').open('w') as log:
             os.write(fd,f'hatari-event {event}\n'.encode())
             os.close(fd)
         result='world.bin' if scene=='reference' else '10000.bin'
-        if scene in ('contact','voice','portrait','transfer','disintegrate','upcom'): result='13000.bin'
+        if scene in ('contact','voice','portrait','transfer','disintegrate','upcom',*encounters): result='13000.bin'
         if scene in ('transfer','disintegrate'): result=f'{ticks[-1]}.bin'
         if scene=='upcom': result='20900.bin'
+        if scene=='title': result='6700.png'
         if scene=='arm': result='10600.bin'
         if scene=='restore': result='11000.bin'
         if scene=='save': result='original.cpt'
@@ -265,6 +370,80 @@ with (out/'trace.log').open('w') as log:
             proc.wait()
         if fifo.is_fifo():
             fifo.unlink()
+
+if scene=='landing':
+    verify_landing(out, coordinate, count, expected,
+                   (out/'trace.log').read_text(errors='replace'))
+
+if scene=='terrain':
+    expected=(0x6e7ba65e,0xd589d43b,0x17b503d5,0xf43f8aee,0x369ebc31,0xd6a6d6d7,0x64d53d7d)
+    for i,pos in enumerate(positions):
+        grid=(out/f'grid{i}.bin').read_bytes()
+        h=0
+        for b in grid:
+            h=(31*h+b)&0xffffffff
+        if len(grid)!=16384 or h!=expected[i]:
+            raise RuntimeError(f'Terrain mismatch at {pos:04x}: {h:08x}')
+    print('All seven terrain grids matched')
+if scene=='title':
+    trace=(out/'trace.log').read_text(errors='replace')
+    panels=[int.from_bytes(bytes.fromhex(row),'big') for row in
+            re.findall(r'^0001658A: ((?:[0-9a-fA-F]{2} ){4})',trace,re.M)]
+    times=[int(t) for t in re.findall(
+        r"Reading debugger commands from 'panel.ini'.*\n> e VBL\n.*?#(\d+)",trace)]
+    if (panels[-3:]!=[0x70300,0x78000,0x70300] or len(times)<3 or
+            any(abs(b-a-1534)>1 for a,b in zip(times[-3:],times[-2:]))):
+        raise RuntimeError(f'Title panels {panels}, refreshes {times}')
+    print('Title changes at', times)
+
+if scene in encounters:
+    # Each selected pointer is relative to the dictionary loaded at $61400.
+    # These replies have no hidden tokens or dynamic hour substitution.
+    expected={
+        'sinox': [(8,0xc072c750)],
+        'sinox-return': [(33,0xee9e1dae),(24,0x7cafe6f3)],
+        'duplicate': [(10,0x25bacd4f),(16,0xc0394a13)],
+        'tromps': [(3,0xaeb50f54),(4,0x47c9120a)]
+    }
+    log=(out/'trace.log').read_text(errors='replace')
+    visits=log.split("Reading debugger commands from 'return.ini'")
+    dictionary=(root/'data/BLOOD.DIK').read_bytes()
+    results=[]
+    for visit in visits:
+        checksum=0
+        offsets=[]
+        for pointer,buffer in re.findall(r'^000197CA: ([0-9a-fA-F ]+).*?^00019800: ([0-9a-fA-F ]+)',visit,re.M|re.S):
+            offset=int.from_bytes(bytes.fromhex(pointer.split('  ')[0]),'big')-0x61400
+            reply=bytes.fromhex(buffer.split('  ')[0])
+            if not reply[0]:
+                continue
+            size=dictionary[offset]&31
+            if reply[:size]!=dictionary[offset+2:offset+2+size] or reply[size]:
+                raise RuntimeError(f'Unexpected reply at {offset:04x}')
+            offsets.append(offset)
+            checksum=(checksum*31+offset)&0xffffffff
+            for value in reply[:size]:
+                checksum=(checksum*31+value)&0xffffffff
+        results.append((len(offsets),checksum))
+        print(f'{scene} visit {len(results)} {checksum:08x}',*(f'{x:04x}' for x in offsets))
+    if results!=expected[scene]:
+        raise RuntimeError(f'Unexpected {scene} dialogue sequence')
+    if (out/'before.bin').read_bytes()!=(out/'after.bin').read_bytes():
+        raise RuntimeError('Site coordinates changed during dialogue')
+    flags=(out/'flags.bin').read_bytes()
+    if scene=='duplicate':
+        fourth=(out/'first.bin').read_bytes()
+        if fourth[50:53]!=bytes.fromhex('5f eb 0f') or not fourth[124]&64 or not flags[0]&64:
+            raise RuntimeError('Duplicate #5 restoration or boarding failed')
+    if scene=='sinox-return':
+        first=(out/'first.bin').read_bytes()
+        if not (first[75]&flags[75]&4 and flags[0]&64):
+            raise RuntimeError('SINOX bit 602 or boarding flag missing')
+    if scene=='tromps':
+        def hits(visit,name):
+            return visit.count(f"Reading debugger commands from '{name}.ini'")
+        if hits(visits[0],'skip')!=1 or hits(visits[1],'raw') or hits(log,'match'):
+            raise RuntimeError('Unexpected traversal of malformed TROMPS line')
 
 if scene=='arm':
     def arm_word(tick,address):
@@ -295,6 +474,32 @@ def projection_hash(data):
             pixel=((low>>bit)&1)+2*((high>>bit)&1)
             checksum=(checksum*31+pixel)&0xffffffff
     return checksum
+
+if scene in ('steering','probe-loss','probe-audio'):
+    log=(out/'trace.log').read_text(errors='replace')
+    mixers=[int(value,16) for value in re.findall(
+        r"Reading debugger commands from 'mixer.ini'.*?> e a0\n[^\n]*?\$([0-9a-fA-F]+)",log,re.S)]
+    last=0x1bc16 if scene=='steering' else 0x171de
+    expected=[0x1bc16,0x1bc3a,last]
+    if scene=='probe-audio':
+        expected=[0x1bc16,0x1bc16]
+        mixers=[m for m in mixers if m==0x1bc16]
+    if mixers[-len(expected):]!=expected:
+        raise RuntimeError(f'Unexpected flight mixer sequence {mixers}')
+    packets=re.findall(r'^00017A82: ([0-9a-fA-F ]+).*?^0001C2BA: ([0-9a-fA-F ]+)',log,re.M|re.S)
+    speeds=set()
+    for i,(raw,velocity) in enumerate(packets):
+        speed=int.from_bytes(bytes.fromhex(velocity.split('  ')[0]),'big')
+        speeds.add(speed)
+        registers=bytes.fromhex(raw.split('  ')[0])
+        if registers!=bytes([8,min(speed,7),6,255-speed,9,registers[5],3,0,2,44,255,255]):
+            raise RuntimeError(f'Unexpected PSG packet {i} at speed {speed}')
+        if registers[5] not in (0,8) or (scene!='probe-audio' and i<32 and registers[5]!=(8 if i%2==0 else 0)):
+            raise RuntimeError(f'Unexpected detection pulse at packet {i}')
+    expected_speeds={'steering':{0,22},'probe-loss':{22},'probe-audio':set(range(23))}
+    if len(packets)<32 or speeds!=expected_speeds[scene]:
+        raise RuntimeError(f'Unexpected probe speeds {speeds}')
+    print(f'Probe PSG verified {len(packets)} packets and {len(speeds)} speeds')
 
 if scene=='probe-loss':
     log=(out/'trace.log').read_text(errors='replace')
