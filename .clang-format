@@ -1,0 +1,4 @@
+BasedOnStyle: Google
+# Embedded headers rely on device definitions supplied by earlier includes.
+SortIncludes: Never
+LineEnding: DeriveLF
