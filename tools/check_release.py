@@ -13,11 +13,23 @@ def fail(message: str) -> None:
     raise SystemExit(message)
 
 
+def resolve_executable(path: Path) -> Path:
+    executable = path.resolve()
+    if executable.is_file():
+        return executable
+
+    windows_executable = executable.with_suffix(".exe")
+    if windows_executable.is_file():
+        return windows_executable
+
+    return executable
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         fail("usage: check_release.py PATH_TO_BLOOD")
 
-    executable = Path(sys.argv[1]).resolve()
+    executable = resolve_executable(Path(sys.argv[1]))
     if not executable.is_file():
         fail(f"executable not found: {executable}")
 
