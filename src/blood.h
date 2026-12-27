@@ -112,6 +112,7 @@ bool destroy_planet(void);
 bool save_game(const char* path, unsigned seconds);
 bool load_game(const char* path, unsigned* seconds);
 int state_test(void);
+int world_test(void);
 void map_select(int x, int y);
 void map_move(int dx, int dy);
 void navigation(uint32_t* pixels, bool map, unsigned step);
@@ -139,7 +140,8 @@ void flight_draw(uint32_t* dst, unsigned elapsed, int pointer_x, int pointer_y);
 void probe_loss(unsigned frame);
 
 extern Byte story[StoryBytes];
-void contact_seed(uint32_t seed);
+void game_seed(uint32_t seed);
+int game_word(void);
 bool contact_begin(void);
 bool contact_reply(const Byte* symbols, unsigned n, unsigned clock,
                    Record* line);
@@ -163,7 +165,8 @@ typedef enum {
   SoundDisintegrate,
   SoundDestroy,
   SoundRevisit,
-  SoundContact
+  SoundContact,
+  SoundLoss
 } Sound;
 bool load_title_audio(const char* dir);
 void title_play(void);
@@ -173,6 +176,7 @@ void audio_stop(void);
 void audio_mute(void);
 bool audio_muted(void);
 void sound_play(Sound event);
+void probe_audio(unsigned speed, bool alert);
 void speak(const Record* line, bool greeting);
 int speaking_slot(void);
 int audio_test(void);
@@ -188,7 +192,7 @@ typedef struct {
 int tremor_strength(unsigned clock, uint16_t deadline);
 void tremor_step(Tremor* t, int strength, int x, int y, int min_y);
 int clock_test(void);
-void title_screen(uint32_t* dst, bool prompt);
+void title_screen(uint32_t* dst, uint32_t elapsed_ms);
 void bridge_screen(uint32_t* dst, unsigned enabled, unsigned step);
 int language_at(int x, int y);
 void language_screen(uint32_t* dst);

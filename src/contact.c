@@ -11,9 +11,17 @@ static int first, end, cursor;
 static unsigned retries;
 static uint32_t random_state;
 
-// Keep dialogue choices reproducible independently of rendering and
-// world generation. Hatari uses XBIOS Random, so seeds are native only.
-void contact_seed(uint32_t seed) { random_state = seed; }
+// XBIOS Random ($16f66) returns the top 24 bits. The world and
+// encounter events read its low word. The phrase gate at $19b74 first
+// shifts the return value by eight. This stream is distinct from $1a8b6.
+void game_seed(uint32_t seed) { random_state = seed; }
+
+static unsigned xbios_random(void) {
+  random_state = random_state * 0xbb40e62du + 1;
+  return random_state >> 8;
+}
+
+int game_word(void) { return xbios_random() & UINT16_MAX; }
 
 // Mode bits are interpreted by record kind. Bit zero allows a phrase
 // to repeat, but limits an effect to its first execution.
@@ -141,8 +149,7 @@ static bool same(Token a, Token b) {
 // matches require every plane-0 token and ignore plane-2 tokens.
 static bool accepts(const Record* r, const Token* input, unsigned n) {
   if (!r->length || (used[cursor] && !(r->mode & RepeatPhrase))) return false;
-  if ((r->mode & RandomGate) && sample_noise(&random_state) > 0x8000)
-    return false;
+  if ((r->mode & RandomGate) && (xbios_random() >> 8) > 0x8000) return false;
   if (r->mode & ExactMatch) {
     if (n != r->length) return false;
     for (unsigned i = 0; i < n; i++)
@@ -163,15 +170,15 @@ static bool accepts(const Record* r, const Token* input, unsigned n) {
   return any;
 }
 
-// $19898. Consecutive guards are alternatives. A failed group skips
-// its body, optionally up to the next guard carrying the boundary flag.
+// $199e0 tests the next guard only on success. After the first failure,
+// $199cc still collects the remaining mode bits to determine where to resume.
 static void guards(unsigned clock) {
-  bool pass = false;
+  bool pass = true;
   unsigned mode = 0;
   while (cursor < end && records[cursor].kind >= BitGuard) {
     const Record* r = records + cursor++;
     mode |= r->mode;
-    pass |= condition(r, clock);
+    pass = pass && condition(r, clock);
   }
   if (pass) {
     effects();
@@ -208,8 +215,8 @@ bool contact_reply(const Byte* symbols, unsigned n, unsigned clock,
   pending = false;
   for (;;) {
     if (!continuation) {
-      unsigned toggle = sample_noise(&random_state);
-      encounter_events(toggle, sample_noise(&random_state));
+      unsigned toggle = game_word();
+      encounter_events(toggle, game_word());
       cursor = first;
       effects();
     }
@@ -291,7 +298,297 @@ static bool timed_guards_test(void) {
   return n == sizeof cases / sizeof cases[0];
 }
 
+// Read a single coordinate clue from the same decimal slots shown in
+// UPCOM. This keeps the route test independent of the site's table index.
+static uint16_t displayed_position(const Record* line) {
+  Byte slots[PhraseSlots];
+  unsigned n = expand_phrase(line, slots);
+  unsigned x = 0, y = 0;
+  bool slash = false;
+  for (unsigned i = 1; i < n; i++) {
+    if (slots[i] == SlashSlot && !slash)
+      slash = true;
+    else if (slots[i] < ZeroSlot || slots[i] > ZeroSlot + 9)
+      return 0;
+    else if (slash)
+      y = y * 10 + slots[i] - ZeroSlot;
+    else
+      x = x * 10 + slots[i] - ZeroSlot;
+  }
+  return slash && x < 256 && y < 128 ? (y << 8) | x : 0;
+}
+
+// Hash the selected dictionary offsets and the visible token bytes from
+// $19800. Coordinate operands can contain zero, so include both bytes.
+static bool check_opening(unsigned lines, uint32_t expected, uint16_t* clue) {
+  Record line;
+  uint32_t hash = 0;
+  if (!contact_begin()) return false;
+  while (contact_reply(NULL, 0, 151, &line)) {
+    if (!lines) return false;
+    lines--;
+    if (clue && line.offset == 0x54e3) *clue = displayed_position(&line);
+    hash = hash * 31 + line.offset;
+    for (unsigned j = 0; j < line.length; j++) {
+      Token t = line.tokens[j];
+      hash = hash * 31 + t.id;
+      if (t.id <= CoordinateToken) {
+        hash = hash * 31 + t.a;
+        hash = hash * 31 + t.b;
+      }
+    }
+  }
+  if (lines || hash != expected) {
+    fprintf(stderr, "Site %d opening %08x, expected %08x\n", galaxy.resident,
+            hash, expected);
+    return false;
+  }
+  return true;
+}
+
+// Force the two contact-enable bits for one site without disturbing
+// neighboring story flags. Site fields can cross a byte boundary.
+static void assign_site_status(int site, unsigned value) {
+  unsigned bit = FirstSiteBit + BitsPerSite * site;
+  for (unsigned i = 0; i < BitsPerSite; i++) {
+    unsigned at = bit + i;
+    Byte mask = 1u << (at % 8);
+    if (value & (1u << i))
+      story[at / 8] |= mask;
+    else
+      story[at / 8] &= (Byte)~mask;
+  }
+}
+
+static bool all_banks_test(void) {
+  unsigned total = 0;
+  for (unsigned bank = 0; bank < Banks; bank++) {
+    int site = bank * SitesPerBank;
+    galaxy.resident = site;
+    galaxy.passenger = -1;
+    galaxy.site[site][0] = galaxy.site[site][1] = (uint16_t)(0x2200 + bank * 4);
+    assign_site_status(site, ContactMask);
+    game_seed(0x12340000u + bank);
+    if (!contact_begin()) return false;
+    unsigned lines = 0;
+    Record line;
+    while (contact_reply(NULL, 0, 151, &line)) {
+      if (++lines > 128 || line.bank != bank || !line.length ||
+          line.length > LineTokens)
+        return false;
+      for (unsigned i = 0; i < line.length; i++)
+        if (!line.tokens[i].id || line.tokens[i].id > Icons) return false;
+    }
+    total += lines;
+  }
+  printf("All %u dialogue banks opened and returned %u valid lines\n", Banks,
+         total);
+  return true;
+}
+
+static bool matcher_test(void) {
+  Record candidate = {.kind = PhraseRecord,
+                      .length = 3,
+                      .tokens = {{.id = 10, .flags = RequiredToken},
+                                 {.id = 11},
+                                 {.id = 12, .flags = IgnoreKeyword}}};
+  cursor = 0;
+  used[0] = false;
+  if (!accepts(&candidate, (Token[]){{.id = 10}}, 1) ||
+      accepts(&candidate, (Token[]){{.id = 11}}, 1) ||
+      !accepts(&candidate, (Token[]){{.id = 10}, {.id = 11}}, 2))
+    return false;
+
+  candidate.mode = ExactMatch;
+  candidate.length = 2;
+  candidate.tokens[0] = (Token){.id = 10, .a = 1};
+  candidate.tokens[1] = (Token){.id = 11, .b = 2};
+  if (!accepts(&candidate, candidate.tokens, 2) ||
+      accepts(&candidate, (Token[]){{.id = 11, .b = 2}, {.id = 10, .a = 1}},
+              2) ||
+      accepts(&candidate, candidate.tokens, 1))
+    return false;
+
+  candidate.mode = Unconditional;
+  candidate.length = 1;
+  if (!accepts(&candidate, NULL, 0)) return false;
+  candidate.mode = Unconditional | RandomGate;
+  game_seed(1);
+  if (accepts(&candidate, NULL, 0)) return false;
+  game_seed(2);
+  if (!accepts(&candidate, NULL, 0)) return false;
+  candidate.mode = 0;
+  candidate.tokens[0].flags = RequiredToken;
+  used[0] = true;
+  if (accepts(&candidate, (Token[]){{.id = 10, .a = 1}}, 1)) return false;
+  candidate.mode = RepeatPhrase;
+  if (!accepts(&candidate, (Token[]){{.id = 10, .a = 1}}, 1)) return false;
+  used[0] = false;
+
+  // Retry one impossible exact phrase. One initial search uses two random
+  // words. The next request exhausts all seven retries plus its first pass.
+  Record saved_record = records[0];
+  int saved_count = count;
+  records[0] = (Record){.kind = PhraseRecord,
+                        .mode = ExactMatch,
+                        .size = 1,
+                        .bank = 0,
+                        .length = 1,
+                        .tokens = {{.id = 10}}};
+  count = 1;
+  galaxy.resident = 0;
+  galaxy.passenger = -1;
+  assign_site_status(0, ContactMask);
+  galaxy.site[0][0] = galaxy.site[0][1] = 0x2200;
+  Byte impossible = 11;
+  Record line;
+  game_seed(0);
+  if (!contact_begin() || contact_reply(&impossible, 1, 151, &line) ||
+      retries != 7)
+    goto fail;
+  if (contact_reply(&impossible, 1, 151, &line) || retries != 7) goto fail;
+  // Eighteen draws from seed zero, including both words of each retry.
+  if (random_state != 0x1b37ba5eu) goto fail;
+  count = saved_count;
+  records[0] = saved_record;
+  printf(
+      "Keyword, exact, unconditional, random and repeat modes passed, seven "
+      "retries consumed\n");
+  return true;
+fail:
+  count = saved_count;
+  records[0] = saved_record;
+  return false;
+}
+
+static bool branch_test(void) {
+  // Seed 6 sets indicator bit 7 on the first search. With code 603
+  // accepted, site 37 passes $47d0 but fails the selector at $47d4.
+  galaxy.resident = 37;
+  story[75] = 8;
+  game_seed(6);
+  if (!check_opening(8, 0xc072c750, NULL) || story[75] != 0x28) {
+    fprintf(stderr, "first SINOX branch failed story=%x\n", story[75]);
+    return false;
+  }
+
+  // Mirror the sinox-return fixture. The four Antennas are away from
+  // home, bits 600 and 420 are set, and bit 103 is clear.
+  galaxy.resident = 36;
+  story[75] = 9;
+  story[52] |= 16;
+  story[12] &= ~128;
+  for (int site = 40; site < 44; site++) {
+    unsigned home = FirstSiteBit + site * BitsPerSite + 2;
+    story[home / 8] &= ~(1u << (home % 8));
+  }
+  if (!check_opening(33, 0xee9e1dae, NULL) || !contact_finished() ||
+      !(story[75] & 4)) {
+    fprintf(stderr, "SINOX return first failed story=%x close=%d\n", story[75],
+            contact_finished());
+    return false;
+  }
+  if (!check_opening(24, 0x7cafe6f3, NULL) || contact_finished() ||
+      !can_board()) {
+    fprintf(stderr, "SINOX return second failed story=%x close=%d board=%d\n",
+            story[75], contact_finished(), can_board());
+    return false;
+  }
+
+  // The unmarked TROMPS branch skips the malformed record. Bit 7
+  // selects one extra line followed by the empty close action instead.
+  galaxy.resident = 48;
+  game_seed(12345);
+  if (!check_opening(3, 0xaeb50f54, NULL) || contact_finished()) {
+    fprintf(stderr, "TROMPS first failed\n");
+    return false;
+  }
+  game_seed(6);
+  bool ok = check_opening(4, 0x47c9120a, NULL) && contact_finished();
+  if (!ok)
+    fprintf(stderr, "TROMPS second failed close=%d\n", contact_finished());
+  return ok;
+}
+
+// Start at BUGGOL and use only visible UPCOM coordinates for navigation.
+// This exercises the story and transport without the map UI or canyon.
+static bool duplicate_test(void) {
+  enum { FirstDuplicate = 60, Torka = 27 };
+  game_seed(0x53575357);
+  if (!generate_world(game_word) || galaxy.resident != 4 || !contact_begin())
+    return false;
+  Record reply;
+  Byte help[] = {77, 50, 73}, duplicate = 88;
+  while (contact_reply(NULL, 0, 151, &reply)) {
+  }
+  while (contact_reply(help, 3, 151, &reply)) {
+  }
+  uint16_t destinations[4] = {0};
+  int clues = 0;
+  while (contact_reply(&duplicate, 1, 151, &reply)) {
+    if (reply.offset >= 0x2e97 && reply.offset <= 0x2ea9) {
+      if (clues == 4) return false;
+      destinations[clues++] = displayed_position(&reply);
+    }
+  }
+  if (clues != 4) return false;
+  const uint16_t home = destinations[0];
+  uint16_t fifth = 0, torka = 0;
+  for (int i = 0; i < 5; i++) {
+    int site = FirstDuplicate + i % SitesPerBank;
+    galaxy.target = i == 4 ? fifth : destinations[i];
+    if (!travel() || galaxy.resident != site) return false;
+    if (i < 3) {
+      Record line;
+      Byte yes = 57;
+      if (!contact_begin()) return false;
+      while (contact_reply(NULL, 0, 151, &line)) {
+      }
+      // #2's final line is random. Ask again if it was omitted.
+      for (int attempt = 0; attempt < 8 && !can_board(); attempt++)
+        while (contact_reply(&yes, 1, 151, &line)) {
+          if (line.offset == 0x533c) fifth = displayed_position(&line);
+        }
+    } else if (i == 3) {
+      if ((site_status(FirstDuplicate) & 1) || !(story[123] & 64) ||
+          (story[124] & 64))
+        return false;
+      if (!check_opening(10, 0x25bacd4f, NULL) || !(story[124] & 64) ||
+          (site_status(FirstDuplicate) & 15) != 15 ||
+          galaxy.site[FirstDuplicate][0] != home ||
+          galaxy.site[FirstDuplicate][1] != home)
+        return false;
+    } else if (!check_opening(16, 0xc0394a13, &torka))
+      return false;
+    if (!board() || !disintegrate()) return false;
+  }
+  // The coordinate returned at $54e3 is Torka's home.
+  galaxy.target = torka;
+  if (!travel() || galaxy.resident != Torka || !contact_begin()) return false;
+  Record invitation;
+  unsigned last = 0;
+  while (contact_reply(NULL, 0, 151, &invitation)) last = invitation.offset;
+  return last == 0x442f && board() && rescued() && galaxy.passenger < 0;
+}
+
 int contact_test(void) {
+  Galaxy saved = galaxy;
+  Byte flags[StoryBytes];
+  memcpy(flags, story, sizeof flags);
+  if (!matcher_test()) return 1;
+  galaxy = saved;
+  memcpy(story, flags, sizeof flags);
+  if (!all_banks_test()) return 1;
+  galaxy = saved;
+  memcpy(story, flags, sizeof flags);
+  if (!branch_test()) return 1;
+  puts("SINOX guards, return visit and both TROMPS branches passed");
+  galaxy = saved;
+  memcpy(story, flags, sizeof flags);
+  if (!duplicate_test()) return 1;
+  puts("BUGGOL clues, five duplicate disintegrations and Torka rescue passed");
+  galaxy = saved;
+  memcpy(story, flags, sizeof flags);
   if (!timed_guards_test()) return 1;
   puts("Nine timed dialogue guards passed");
   // Pocketsoft snapshot: site 8, clock 0151, selected record $6495e
@@ -302,7 +599,7 @@ int contact_test(void) {
   if (story[0] || story[1]) return 1;
   encounter_events(0x7ff, 0xe800);
   if (story[0] != 128 || story[1] != 2) return 1;
-  contact_seed(12345);
+  game_seed(12345);
   Record line;
   Byte original = story[3];
   story[2] = story[3] = 255;

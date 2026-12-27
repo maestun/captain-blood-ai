@@ -305,13 +305,15 @@ static void update_warning(void) {
   }
 }
 
-static void detect_probe(void) {
+static bool detect_probe(void) {
   // $1bd36 and $17a40. Bit four lowers the detection threshold
   // from 4088 to 160. Only alternate high samples count.
   if ((galaxy.status & GuardedSite) && altitude >= DetectionAltitude) {
     exposure = (exposure + 1) % 18;
     if (exposure == 17) alarm = true;
+    return (exposure & 1) != 0;
   }
+  return false;
 }
 
 // $1c3f0 draws from front to back into two bitplanes. Each terrain
@@ -439,7 +441,11 @@ int fly_probe(int x, int y, int throttle) {
     }
   } else
     controls(x, y, throttle);
-  detect_probe();
+  bool pulse = detect_probe();
+  if (damage >= FatalDamage)
+    sound_play(SoundLoss);
+  else if (!goal)
+    probe_audio(speed, pulse);
   return damage >= FatalDamage ? -1 : goal;
 }
 

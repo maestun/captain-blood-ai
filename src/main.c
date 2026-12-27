@@ -306,6 +306,7 @@ static void start_contact(void) {
 }
 
 static void finish_landing(void) {
+  audio_stop();
   flight_result = 1;
   remember_landing();
   landing_prepare(true);
@@ -821,11 +822,7 @@ static void draw_contact(char* title, size_t capacity) {
     }
   }
   bool talking = spoken >= 0 || last_spoken >= 0;
-  if ((talking && last_spoken != spoken) ||
-      (!talking && (Sint32)(now - idle_at) >= 0)) {
-    frame++;
-    idle_at = now + 20 * (5 + ((frame * 13u + bank) & 15));
-  }
+  if (talking && last_spoken != spoken) frame++;
   animate(pixels, bank, false, frame, talking);
   last_spoken = spoken;
   // $18dfc starts at 8 and $18e1c reloads 16 after underflow.
@@ -941,7 +938,7 @@ static void draw_orbit(unsigned ticks, unsigned controls) {
 
 static void draw(SDL_Window* window, SDL_Renderer* renderer,
                  SDL_Texture* texture) {
-  char title[1024] = "Captain Blood | Click or press a key to begin";
+  char title[1024] = "Captain Blood";
   static int cursor = -1;
   int visible = page == Title || page == Vocabulary || page == Portraits;
   if (visible != cursor) {
@@ -949,7 +946,7 @@ static void draw(SDL_Window* window, SDL_Renderer* renderer,
     cursor = visible;
   }
   if (page == Title) {
-    title_screen(pixels, (SDL_GetTicks() / 800) % 2 == 0);
+    title_screen(pixels, SDL_GetTicks() - game_start);
   } else if (page == Languages) {
     language_screen(pixels);
     snprintf(title, sizeof title,
@@ -1130,7 +1127,7 @@ static int upcom_test(void) {
   // Hatari voice and upcom scenes. The ST stores slot numbers, the
   // editor stores vocabulary IDs. Include the hand in all three frames.
   galaxy.resident = 8;
-  contact_seed(12345);
+  game_seed(12345);
   if (!contact_begin()) return 1;
   page = Contact;
   ui = (Upcom){0};
@@ -1245,6 +1242,33 @@ static int upcom_test(void) {
 }
 
 static int presentation_test(void) {
+  // The prompt stays hidden across the entire cycle. The first BLOOD_I
+  // image is the unmodified gray alien panel at full brightness.
+  title_screen(pixels, 0);
+  uint32_t credits = frame_hash();
+  for (int i = 0; i < W * H; i++)
+    if (pixels[i] == 0xffb60000) return 1;
+  title_screen(pixels, 30280);
+  for (int i = 0; i < W * H; i++)
+    if (pixels[i] != 0xff000000) return 1;
+  title_screen(pixels, 31000);
+  if (frame_hash() != 0xdb241fb3u) return 1;
+  title_screen(pixels, 57000);
+  if (frame_hash() != credits) return 1;
+  title_screen(pixels, 82000);
+  if (frame_hash() != 0xdb241fb3u) return 1;
+  puts("Title credits, palette fade and returning alien panel passed");
+
+  // VBL 10600. The saved screen address $7f338 and shift 14 locate
+  // the last rendered hand at (126,184), before the next IKBD packet.
+  Galaxy previous = galaxy;
+  galaxy.position = galaxy.target = 0x26e0;
+  navigation(pixels, true, 59);
+  arm_draw(pixels, 126, 184, 12, true, false, 0);
+  galaxy = previous;
+  if (frame_hash() != 0x83d30723) return 1;
+  puts("Complete map and hand frame passed");
+
   // Hatari arm scene, VBL 9510..9522. The bottom two scan lines
   // of the orbital viewport under the raised fingertip are black.
   static const uint32_t expected[] = {
@@ -1327,6 +1351,20 @@ static int presentation_test(void) {
 // Native regression frames at the destination in ref/captain_blood_10.gif.
 // These fix the phase and camera explicitly, independent of SDL timing.
 static bool graphics_test(void) {
+  // $1b3e8, immediately after the optional longitude and latitude warps.
+  static const struct {
+    uint16_t position;
+    uint32_t hash;
+  } grids[] = {{0x1522, 0x6e7ba65e}, {0x1523, 0xd589d43b}, {0x1526, 0x17b503d5},
+               {0x1530, 0xf43f8aee}, {0x1544, 0x369ebc31}, {0x154c, 0xd6a6d6d7},
+               {0x29ba, 0x64d53d7d}};
+  for (unsigned i = 0; i < sizeof grids / sizeof grids[0]; i++) {
+    const Byte* grid = planet_generate(grids[i].position);
+    uint32_t hash = 0;
+    for (int j = 0; j < 256 * 64; j++) hash = hash * 31 + grid[j];
+    if (hash != grids[i].hash) return false;
+  }
+  puts("Seven Pocketsoft planet grids passed");
   Galaxy saved = galaxy;
   galaxy = (Galaxy){
       .position = 0x432d, .target = 0x432d, .resident = -1, .passenger = -1};
@@ -1342,6 +1380,11 @@ static bool graphics_test(void) {
     draw_orbit(t, 0x1c0);
     if (expected[t] && frame_hash() != expected[t]) return false;
   }
+  begin_approach(galaxy.position, true);
+  navigation(pixels, false, 59);
+  draw_orbit(ArrivalTicks, 0x1c0);
+  if (frame_hash() != expected[ArrivalTicks]) return false;
+  puts("Jump starfield matches after dropped frames");
   launch_probe();
   skip_to_landing();
   landing_prepare(true);
@@ -1352,7 +1395,31 @@ static bool graphics_test(void) {
   return frame_hash() == 0x731bf25a;
 }
 
+// Replay the same EmuTOS timer seed as the arm capture. Compare all
+// 256 bytes of the site table, then verify the next XBIOS result.
+static bool world_sequence_test(void) {
+  Galaxy saved = galaxy;
+  game_seed(0x535f535f);
+  if (!generate_world(game_word)) return false;
+  uint32_t hash = 0;
+  for (int i = 0; i < SiteCount; i++)
+    for (int j = 0; j < 2; j++) {
+      uint16_t p = galaxy.site[i][j];
+      hash = hash * 31 + (p >> 8);
+      hash = hash * 31 + (p & 255);
+    }
+  bool ok =
+      hash == 0xc94b79ba && galaxy.position == 0x26e0 && game_word() == 0x096d;
+  galaxy = saved;
+  return ok;
+}
+
 static int test(void) {
+  if (!world_sequence_test()) {
+    fprintf(stderr, "XBIOS world replay failed\n");
+    return 1;
+  }
+  puts("XBIOS world and next random word passed");
   if (!graphics_test()) {
     fprintf(stderr, "Map, jump, orbit or landing frame mismatch\n");
     return 1;
@@ -1363,7 +1430,7 @@ static int test(void) {
     return 1;
   }
   if (clock_test() || audio_test() || dialogue_test() || state_test() ||
-      contact_test())
+      world_test() || contact_test())
     return 1;
   if (flight_test()) {
     fprintf(stderr, "Flight replay failed\n");
@@ -1470,7 +1537,6 @@ static int test(void) {
          !matches(records, (Byte[]){77, 83}, 2);
 }
 
-static int host_word(void) { return rand() & 65535; }
 static int trace_word(void) {
   unsigned n;
   return scanf("%x", &n) == 1 ? (int)(n & 65535) : -1;
@@ -1539,15 +1605,16 @@ int main(int argc, char** argv) {
       printf("%04x %04x\n", galaxy.site[i][0], galaxy.site[i][1]);
     return 0;
   }
-  srand((unsigned)time(NULL));
-  if (!generate_world(host_word)) return 1;
+  // EmuTOS initializes Random from two copies of a timer word.
+  uint32_t seed = (uint16_t)time(NULL);
+  game_seed(seed * 0x10001u);
+  if (!generate_world(game_word)) return 1;
   actor = galaxy.resident / SitesPerBank;
   begin_approach(galaxy.position, false);
   if (!strcmp(mode, "--test")) {
     if (!load_title_audio(dir ? dir : "data")) return 1;
     return test();
   }
-  contact_seed((uint32_t)rand());
   if (!strcmp(mode, "--dump")) {
     for (int i = 0; i < count; i++) {
       Record r = records[i];
@@ -1734,6 +1801,15 @@ int main(int argc, char** argv) {
     }
   } else
     for (;;) {
+      // $18e5a decrements the idle timer even during speech. Consume one
+      // XBIOS word per expiry, independent of the number of SDL redraws.
+      if (page == Contact && !contact_finished()) {
+        Uint32 now = SDL_GetTicks();
+        while ((Sint32)(now - idle_at) >= 0) {
+          idle_at += 20 * (6 + (game_word() & 15));
+          if (last_spoken < 0) frame++;
+        }
+      }
       if (transferring()) advance_transfer(SDL_GetTicks());
       if (page == Destruction && SDL_GetTicks() - destruction_start >= 904 * 20)
         page = Orbit;

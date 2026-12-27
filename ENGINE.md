@@ -2,7 +2,7 @@
 
 This guide covers the C11/SDL2 engine in this directory and the **Pocketsoft Atari ST release** in [data](data/). It contains story spoilers. The comparison uses the supplied files, recovered routine addresses, recorded Hatari experiments and the native regression suite. There is no instruction-by-instruction coverage map of the unpacked program. A percentage complete would be misleading.
 
-**The biggest unresolved question is whether a player can follow the same clues, make the same choices and reach the same ending from a fresh game.** Native code handles the trip from the cockpit through a landing, conversation, transport and rescue. The strongest evidence is for individual routines and selected scenes. A rescue test goes directly to site 27, and several original-game captures force the flight to end early. Neither exercises the whole route.
+**The biggest unresolved question is whether a player can follow the same clues, make the same choices and reach the same ending from a fresh game.** Native code handles the trip from the cockpit through a landing, conversation, transport and rescue. The strongest evidence is for individual routines and selected scenes. The native story test boards and disintegrates all five duplicates before rescuing Torka. It decodes the destinations from UPCOM but bypasses the map UI and flights. Several original-game captures also force early landings.
 
 [Controls](#controls-and-gameplay) · [Research tools](#research-tools) · [Reference comparison](#comparing-the-references-with-pocketsoft) · [Architecture](#architecture-and-ownership) · [Graphics](#from-disk-bytes-to-pixels) · [World state](#world-time-and-consequences) · [Planet effects](#procedural-images-and-travel) · [Flight](#probe-flight-and-touchdown) · [Dialogue](#upcom-and-the-dialogue-interpreter) · [Portraits](#portrait-animation-and-transport) · [Audio](#sample-playback) · [Saves](#save-layout-and-restoration) · [Verification](#reproducing-the-evidence)
 
@@ -13,19 +13,19 @@ The [completion checklist](TODO.md) tracks fixes, open questions and tests still
 | Area | Evidence and limits |
 |---|---|
 | Startup and title | Both BLOOD_I images decode. The sample list plays and loops. Language selection and bridge have reference frame checks. |
-| Cockpit, arm and map | Thirteen hand frames, a severe tremor trace, button masks and a map comparison. One map capture differed by 20 pixels near the hand. |
+| Cockpit, arm and map | Thirteen hand frames, a severe tremor trace, button masks and a map comparison. The complete map and hand frame matches at VBL 10600. |
 | Galaxy and navigation | A replay of 174 random words reproduced the starting state and all 64 site pairs, including a duplicate restart. |
-| Orbit and scanner | All 16,384 terrain bytes matched for 186/41. The globe, scanner, markers and starfield are implemented. |
+| Orbit and scanner | All 114,688 terrain bytes matched across seven planets. The globe, scanner, markers and starfield are implemented. |
 | Hyperspace and destruction | Raster tables, two generated wave fields and phase changes are implemented. |
 | Probe flight | One controlled run matches terrain, 120 updates, seven pre-HUD projections and a collision. A loss capture checks static. |
-| UPCOM and story | All 16 banks indexed. Six MIGRAX replies, keyboard editing, selected panel frames, pickup and several story mutations have checks. |
+| UPCOM and story | All 16 banks indexed. Checks include six MIGRAX replies and 98 controlled replies across SINOX, TROMPS and NUMEROS, plus editing, selected panel frames and pickup. |
 | Portraits and transfers | Both streams run for all 16 banks in tests. One BUGGOL sprite comparison and selected full MIGRAX transfer frames match. |
 | Audio | Title sample playback, sampled effects and speech run. All 6,144 source lookup indices matched for the MIGRAX greeting. |
 | Saves and rescue | A starting save matched 1,200 payload bytes. An ST restore accepted a native passenger state. One restored rescue frame matched. |
 
 Three distinctions matter when investigating a discrepancy.
 
-* **Known missing or simplified behavior** includes the continuous probe tone, the exceptional raw dialogue record, approximate jump phase timing and independent random streams.
+* **Known missing or simplified behavior** includes the analog PSG response, jump phase timing and the original interrupt schedule.
 * **Unverified behavior** includes most late-game branches. A lack of reference captures does not establish that a feature is absent.
 * **Deliberate port choices** include keyboard shortcuts, captions, destructive-action confirmation, a resizable display, interpolated flight, the longer jump and the three optional gameplay switches. The disk loader, GEMDOS and hardware interrupts are outside the native runtime.
 
@@ -63,7 +63,9 @@ No script difference requiring a release-specific workaround emerged in these fi
 
 The bank names in the file differ from the characters used in the reference. For example ONDO BELLE is the Torka bank, ONDO MOCHE is Trauma, and NUMEROS contains the Duplicate script. The reference numbers aliens 1–64. Subtract one for the C site index. Its fourth Torka slot is #28, index 27, on Corpo. A bank name alone does not identify a particular resident.
 
-The Duplicate script explains how four slots can represent five duplicates. The first slot serves both #1 and #5. Effects at $548a and $548e set bit 998 and restore the first four status bits of site #61. Later guards distinguish the new role using bit 998 and the other duplicates' alive flags. This gives a concrete test for the full route. Compare the status bits **and** coordinate words, especially after destruction, since setting a story bit alone does not remove a coordinate tombstone.
+The Duplicate bank uses four slots for five characters. The first slot serves both #1 and #5. At $547e the original interpreter processes $5486, $548a and $548e before displaying the line. It permits boarding, sets bit 998 and sets bits 400–403 on site #61. In the controlled capture the first site's status went from $1a to $1f. Both position words stayed unchanged. The operation cannot clear a destroyed planet's coordinate flag.
+
+The native test in `contact.c` uses normal dialogue, pickup and disintegration logic for all five. It answers YES to #1 and reads the return destination from the decimal slots at $533c. After #4 has been disintegrated, $549c admits #5 when bit 998 is set and bits 405, 410 and 415 are clear. The test follows #5's $54e3 clue to Torka and boards her after $442f. It uses a fixed clock, direct destinations for #1–4 and no canyon simulation.
 
 Kroah’s shorthand for a failed [S] condition suggests ending the session. In the Pocketsoft code the mode-$80 failure branch at $1990c goes to the end-of-search path at $19936. An empty assignment uses a separate close path at $19a50. Keep those outcomes distinct until a controlled encounter confirms when the interface actually closes.
 
@@ -126,7 +128,7 @@ A VBL is a vertical blank interval. The port uses 20 ms as the unit for many 50 
 
 | Subsystem | Native schedule |
 |---|---|
-| Title | Alternates the flash state every 800 ms |
+| Title | First change after 30 seconds, then every 1,534 nominal 60 Hz refreshes |
 | Fade / shutter / iris | 200 / 240 / 360 ms |
 | Warp / planet growth | 255 × 25 ms followed by 36 × 20 ms, totaling 7,095 ms |
 | Scanner | Phase decreases by two every 100 ms |
@@ -151,6 +153,8 @@ A timeout is a scheduling target. Rendering cost, event traffic and the host aud
 | BLOOD_VX | 46,905 bytes shared by effects and alien speech |
 | BLOOD_H, ETHNICOL.JAR | Title sequence directory and playback commands in the last 324 bytes of H, with samples in JAR |
 
+[Modding tools](tools/MODDING.md) extract and rebuild the ten native assets. The loader accepts variable-length BLOOD.DIK files up to 160 KiB. It checks the fixed $1a30 prefix, declared flag and record sizes, every directory span, bank terminators and consumed flag groups before using the data. Original offsets in this report apply to the unmodified disk.
+
 The first eight files are required by `load()`. Missing title audio produces a warning in normal play. The STX disk image is an input to the capture tool. The native application reads extracted files.
 
 Compared with the earlier extraction, Pocketsoft has an identical BLOOD.PRG. BLOOD_H is 32,894 bytes instead of 32,898, and 210 bytes differ in the second BLOOD_I frame. Tests accept both known frame checksums. The ARCHE palette assignment from BLOOD_K offset 2 is provisional.
@@ -163,7 +167,7 @@ A raster effect changes the meaning of an index as the display traverses the ima
 
 The hit table at $187e2 uses inclusive bounds in half-width X and bottom-origin Y. A native hit compares `x/2` and `200-y`. The control mask gates the result. Orbit normally permits $01c0, the map $0020, scanner $0108 and the bridge $001c plus conditional passenger and revisit bits. During arrival the orbit controls are locked.
 
-The title prompt blinks by replacing palette entry 1 with entry 0 on alternate phases. The bitmap stays unchanged.
+The credits appear first. The original switches to the gray alien at $1680e when its playlist reaches $1dfc8. The port uses elapsed time so a missing audio device or mute does not freeze the cycle. It uses 17 refreshes to switch pages, 16 to fade back up, and a 1,500-refresh hold plus the remaining boundary tick. Each fade subtracts brightness separately from all three ST channels every other refresh. The credits always map ink 1 to ink 0 to hide the red prompt and its border. The PNG export retains the original art.
 
 The four 16-row tip poses occupy BLOOD_M rows 0–63. The resting hand begins at 64 and the shared wrist at 80. Holding a button or speaking raises the tip six pixels. The phase advances by 96 per VBL. Speech has its own press flag so that finishing a line cannot release a physical button.
 
@@ -176,6 +180,8 @@ Maximum upward reach is a **minimum SDL row**. The limits are 12 on the map, 85 
 ### Creating and moving between sites
 
 A packed coordinate is `(y << 8) | x`, with x in 0–255 and y in 0–127. Bit 15 can mark destruction. The map converts the mouse using `x=clamp(mouseX-32,0,255)` and `y=145-mouseY`. The left readout tracks the mouse. The right readout shows the selected crosshairs. Arrow movement wraps each axis. A jump to zero or the current position fails.
+
+The EmuTOS XBIOS Random stream uses unsigned 32-bit arithmetic. Copy a timer word into both halves of the seed, then advance with `state = state * 0xbb40e62d + 1`. The result is `state >> 8`. The port seeds from wall time. A replay from $535f535f gives position $26e0, the entire captured site table and next word $096d. The world, contact events and idle timer use the low word. The phrase gate at $19b74 shifts the result another eight bits before comparing. Portrait idle expiry consumes a word even during speech. Redrawing a frame does not advance this stream.
 
 At $16968 generation fills the 64 sites backwards. Shift a random word right by one, retain X from 9 through 247 and require the packed value to be greater than $1400 and at most $7800. A duplicate restarts the **entire** placement pass. The next random word selects starting site `(word & 0x30)/4`, one of 0, 4, 8 or 12.
 
@@ -226,7 +232,7 @@ Keeping both halves of each swapped product matters. Planet generation starts fr
 1. Seed coarse samples. Fill the edges and then the interior in successively finer horizontal and vertical passes.
 2. At each midpoint average the endpoints. Advance a 16-bit noise word by multiplying by the position and adding one. Add its signed low byte shifted down by the subdivision depth, then saturate to 0–255.
 3. Preserve a quirk of $1b3f6. After a vertical overflow the next midpoint can inherit a high byte of $ff, equivalent to adding −256. The horizontal path clears it.
-4. Depending on the distortion word, shear the texture in memory and optionally remap each column's row index modulo 256. The order and direction of copying affect overlapping samples.
+4. Depending on the distortion word, shear the texture in memory and optionally remap each column's row index modulo 256. The branch at $1b3dc advances the signed displacement once per column. The order and direction of copying affect overlapping samples.
 
 The globe uses integer half-widths derived from a circle, widened by 5/4. It repeats the last width at the equator. For each of 48 longitude offsets it draws mirrored samples around (128,88), reflecting latitude near the poles. The upper three sample bits select the color ramp, with zero remapped to one. Rotation subtracts two from the byte phase per orbit tick. The projected radius grows from 2 to 38.
 
@@ -359,7 +365,7 @@ continue     -> resume after previous line and its effects
 end of scan  -> retry eligible unanswered question, compose, or close
 ```
 
-**Guards, $1996a.** Read signed 16-bit operands. A nonnegative value requires its story bit set, a negative value requires the absolute bit clear. All operands of one guard must pass. Consecutive guards are alternatives, so any passing guard admits the body. Kind 5 requires the current whole minute to be at least the threshold. Kind 6 requires it to be strictly below the threshold. Remaining words test bits. For example $23cf requires minute ≥ 160 and bit 400 set.
+**Guards, $1996a.** Read signed 16-bit operands. A nonnegative value requires its story bit set, a negative value requires the absolute bit clear. All operands of one guard must pass. Consecutive guards must also all pass. Success at $199e0 advances to the next test via $199f0. Failure at $199c6 latches the failure and $199cc accumulates the remaining mode bits without evaluating more conditions. This affects the MIGRAX pair $354d/$3551 and the SINOX pair $47d0/$47d4. In the latter test, bit 280 was set but the second resident failed the first-resident selector. With the code accepted and bit 7 set, the ST chose $4ab0. The earlier port incorrectly displayed $47dc. Kind 5 requires the current whole minute to be at least the threshold. Kind 6 requires it to be strictly below the threshold. Remaining words test bits. For example $23cf requires minute ≥ 160 and bit 400 set.
 
 Guard modes are combined across the group. On failure $80 ends the search. With $40 the scan skips forward to a guard carrying $20. Otherwise it resumes at the next guard. A passing group executes immediate effects. The nine time-sensitive records start at $23cf, $4154, $4a5e, $4c6a, $4ca4, $4cb2, $4cc0, $53c0 and $53fc.
 
@@ -367,7 +373,7 @@ Guard modes are combined across the group. On failure $80 ends the search. With 
 
 **Effects, $199f6.** A run of kind 2 records immediately after a selected line can change the world before the player sees the line. Positive operands set bits and negative ones clear them. An empty effect requests closure. The resident status is refreshed after changes. The implementation checks mode bit 0 for one-shot effects, but the disk contains 280 mode-zero effects and one mode-$02 effect. No supplied effect exercises that one-shot path.
 
-**Continuation and retries.** A visible response leaves the cursor after its effects. Clicking the blinking globe continues from there. A continuation that exhausts the bank returns to composition. The next unanswered question can get up to seven further searches. On a fresh search, two random samples can toggle bit 9 or set bit 7. Random state is local to the native interpreter. Reproducing the same player input alone does not force the same branch.
+**Continuation and retries.** A visible response leaves the cursor after its effects. Clicking the blinking globe continues from there. A continuation that exhausts the bank returns to composition. The next unanswered question can get up to seven further searches. On a fresh search, two random samples can toggle bit 9 or set bit 7. World generation, idle timing and responses share the XBIOS stream. Reproducing the same player input alone does not force the same branch.
 
 **Display and speech.** HOUR[0,0] takes the current whole minute. COORDINATE[n,0] reads the home word of site n−1. COORDINATE[0,n] reads its current word. Expansion converts the values to decimal icon slots with a slash between X and Y. The expanded buffer has 16 slots. Speech uses at most the first eight. The native captions resolve localized labels separately.
 
@@ -377,10 +383,18 @@ Guard modes are combined across the group. On failure $80 ends the search. With 
 
 **Torka at site 27.** ONDO BELLE guard $43eb tests bit 4, the fourth resident selector. The final invitation at $442f is followed by $4434 setting bit 999 and $4438 setting bit 6. The player can board immediately. At $18b82 the special bit changes the pickup outcome. The port sets story bytes 254 and 255 to $ff, frees the passenger slot and raises the deadline to $ffff. The renderer then selects BLOOD_P entry zero. The test in save.c travels directly to site 27, advances the lines, boards and round-trips the state. It bypasses the task of discovering the destination through other conversations.
 
-### Unresolved script evidence
+### Following the clues
 
-* **TROMPS at file offset $4e49** has kind 0, mode $45 and payload `40 ff fd 58`. The indexer retains the bytes and leaves the token count at zero. A closing effect precedes it at $4e47. Kroah also marks $ff and $fd as invalid inside an exact-match line. No valid player input contains these IDs. Its reachability and effect on the original cursor remain unverified.
-* **SINOX at $4a49** sets bit 602 in the current code. Kroah identifies the same repeatable assignment. The Pocketsoft handler at $199f6 tests mode bit 0 for reuse and gives bit 1 no special treatment. A closing effect follows, then a guard at $4a4f tests bits 1 and 602. A return visit is a useful discriminating test.
+The test starts with timer seed $5357 and reaches BUGGOL at 101/30. Send CODE INFORMATION HELP ($2d76), then DUPLICATE. Replies $2e97 through $2ea9 give 196/26, 126/57, 15/54 and 111/97. Answer YES as needed and disintegrate each passenger. The coordinate from $533c points back to the first home for the fifth pickup. The $54e3 clue then sends the ship to 149/112 for Torka. The regression decodes the displayed decimal symbols, holds the clock at 01:51 and calls travel and contact directly. The original's controller timing and canyon routes remain separate verification tasks.
+
+### Controlled dialogue traces
+
+The four encounter scenes force touchdown and seed the resident and prerequisite flags. The game initializes each encounter and chooses the replies. The debugger redirects the transmitter to its continuation path at $195d4 after slot expansion, skipping speech. For a second visit it re-enters $18c3e with the first visit's story table. These checks cover dialogue execution independently of travel and UI timing.
+
+Each visit starts with a zero checksum. For each visible reply, multiply by 31 and add the dictionary offset from $197ca minus $61400. Repeat the multiply and add for each output byte at $19800, including zero coordinate operands. Keep the low 32 bits each time. The native tests use the same offsets and visible token bytes.
+
+* **TROMPS** has a malformed phrase at $4e49 with mode $45 and payload `40 ff fd 58`. With bit 7 clear the failed guard at $4e3e skips its body. The cursor reads the malformed header at $1982a and skips it at $19b40. With bit 7 set the game selects $4e42 and executes the close at $4e47. Neither path sends the malformed line to the matcher at $19a60. Its bytes stay raw.
+* **SINOX** with bits 600, 603 and 420 set, bit 103 clear and the four Antennas away from home reaches $4a43. The following effect at $4a49 sets bit 602 before $4a4d closes the session. Bit 602 survives re-entry. The guard at $4a4f then admits $4a55 (ME WANT TELEPORT) and $4a5a sets boarding permission.
 * A static scan of signed operands finds 105 distinct story bits read by guards and 69 written by effects, excluding clock thresholds. Of these, 51 are read only and 15 written only **within those two record classes**. Initialization, cockpit actions and site logic also touch the table. These counts do not identify dead code.
 
 ## Portrait animation and transport
@@ -427,6 +441,19 @@ The audio device produces mono signed 16-bit output at 48 kHz. A playback descri
 The ST Timer A rate is `614400/period`. At 48 kHz a source sample spans `5*period/64` output frames. The callback adds 64 phase units per output frame and carries the remainder across clip boundaries. The source byte loses its bottom two bits. The native renderer maps level linearly and applies a quarter-step smoothing filter. The ST's two PSG volume channels have a different analog response.
 
 The MIGRAX opening at $355e contains three laugh symbols. Six fragments give 6,144 source samples. At period 110 this yields exactly 52,800 output frames, or 1.1 seconds, excluding the contact cue. The source order has a Hatari comparison. Listening quality, PSG response and device latency require separate checks.
+
+### Probe sound
+
+The ST starts the flight mixer at $1bc16 after the launch or revisit samples finish. Each mouse packet updates a list of register/value pairs at $17a82. The code at $17a74 sends that list to the sound chip. The native flight step updates the same parameters under the SDL audio lock, leaving oscillator phase in the callback.
+
+| Source | Recovered behavior |
+| --- | --- |
+| Channel A | Noise volume is `min(speed,7)`. The low five bits of the complemented speed select noise period 31 at rest through 9 at full throttle. |
+| Channel B | Tone period 44. On guarded planets, alternating packets at or above altitude 160 select volume 8. Other packets select zero. The audible pulses start before the sustained warning. |
+| Channel C | The program at $1bc3a combines tone period 511, noise period 31 and a descending envelope with period $1fff. A collision starts it alongside the sample sequence. Loss starts it during static and $171de silences the mixer afterward. |
+
+The impact path at $1bef6 returns to the flight mixer after the samples. Touchdown resets the channels at $1cb6c. The native skip and abort paths stop or replace playback. The register checks cover the controlled speed sweep, the first collision, forced touchdown and warning-induced loss. They do not measure analog output. The native oscillator uses a nominal 2 MHz clock, a 17-bit noise register and approximate volume and envelope levels. Pulse durations follow the native flight step.
+
 
 ## Save layout and restoration
 
@@ -606,14 +633,21 @@ Use `python3 tools/capture.py --scene NAME` for the scenes below. Output goes to
 
 | Scene | Check and scope |
 |---|---|
+| `title` | Trace $16606 and the screen pointer. After the initial credits reload, the alien, credits and alien screens are 1,534 refreshes apart. |
+| `terrain` | Compare the 16 KiB fields at $70000 after $1b3e8 for $1522, $1523, $1526, $1530, $1544, $154c and $29ba. |
 | `reference` | Replaying 174 random words through `./build/blood --world` reproduced six bytes at $16b4a and 256 at $16b52, including a restart after 53 accepted sites. The icon export matched all 5,120 bytes at $60000. |
-| `bridge` | Compare the bridge and map. The bridge and language tests cover full frames. The map at VBL 10600 differed by 20 pixels near the hand. |
+| `bridge` | Compare the bridge and map. The bridge and language tests cover full frames. At VBL 10600 use the last drawn pose (126,184), derived from $17938 and $17946, with the palette at $17ff8. Using the pending IKBD packet caused the previous 20-pixel discrepancy. At position $26e0 the native frame hash is 83d30723. |
 | `arm` | Read $17940 and $17942 and compare the 32-pixel-wide hand region at VBL 9510–9522, including all four pressed poses. |
 | `destroy` | Follow the planet flash and raster sweeps. The framebuffer alone omits mid-frame palette writes. |
 | `scanner`, `flight` | Select the relevant cockpit control and record a second snapshot at VBL 10000. |
 | `steering` | Pin position $29ba, enable detection and fix the mouse after descent. Compare 16 KiB of terrain, 120 updates and seven 256 × 127 pre-HUD images. The first collision occurs on manual update 94. |
+| `probe-audio` | Set speed 0 through 22 in consecutive IKBD packets, then force touchdown. Check the five PSG writes per packet and flight mixer resets. |
 | `probe-loss` | Hold the probe high through detection. Compare ten static images and final checksum 56310c4c. |
 | `contact` | Set the canyon counter at $1c736 to −1 at the first $1bf6e check. This exercises landing and the opening exchange while bypassing the remaining flight. XBIOS Random can change the resident. |
+| `sinox` | Second resident with the code accepted and bit 7 set. Eight replies starting at $4ab0. |
+| `sinox-return` | First resident, 33 replies through $4a43, then 24 through $4a55 after re-entry. |
+| `tromps` | Three replies with bit 7 clear, four with it set. Trace header reads, skips and matcher entry for $4e49. |
+| `duplicate` | Seed the state after #1–3. Check ten lines for #4, simulate its removal, then check 16 lines for #5. Compare the entire site table before and after. |
 | `upcom` | Advance six MIGRAX replies, drag the slider, enter two symbols, insert a digit and erase it. The 320 × 94 panel including the hand gives 7828aaf7 and c92f4acf for the opening globe states and 4102a53a after editing. |
 | `portrait` | Count BUGGOL updates through VBL 13000, then render the same count natively. One capture matched 2,740 covered pixels at update 141. Native tests exercise both sequences of all 16 banks through 420 updates. |
 | `transfer`, `disintegrate` | Pick up MIGRAX and either revisit and unload or disintegrate. Flight completion is forced at $1bf6e. The transfer control remained active for 98 frames after unloading. Tests include full MIGRAX frames and the hand. |

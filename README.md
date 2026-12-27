@@ -33,4 +33,4 @@ Click the globe to advance or send a message.
 In orbit, **F5** overwrites the single `BLOOD.CPT` save in the working
 directory. **F9** loads it. **Esc** quits.
 
-[Full controls](ENGINE.md#controls-and-gameplay) · [Engine and research tools](ENGINE.md) · [Remaining work](TODO.md)
+[Extract and rebuild mods](tools/MODDING.md) · [Full controls](ENGINE.md#controls-and-gameplay) · [Engine and research tools](ENGINE.md) · [Remaining work](TODO.md)

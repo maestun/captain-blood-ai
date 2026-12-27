@@ -115,13 +115,15 @@ const Byte* planet_generate(uint16_t position) {
       for (int i = 0; i < 16384; i++) terrain[i] = terrain[i + 1 + i / 256];
     }
   }
+  // $1b3d2 adds the signed shift once per column. DBF at $1b3dc
+  // returns to $1b3d4, so each row in that column uses the same shift.
   if ((twist & 255) <= 32) {
     int offset = (twist & 0x8000) ? -(int)(twist & 7) : (int)(twist & 7);
     Byte column[256];
     for (int x = 1; x < 64; x++) {
       for (int y = 0; y < 256; y++) column[y] = terrain[y * 64 + x];
       for (int y = 0; y < 256; y++)
-        terrain[y * 64 + x] = column[(y + (y + 1) * offset) & 255];
+        terrain[y * 64 + x] = column[(y + x * offset) & 255];
     }
   }
   return terrain;
@@ -393,6 +395,14 @@ void begin_approach(uint16_t position, bool jump) {
   elapsed = jump ? 0 : WarpTicks;
 }
 
+static bool project_star(Star s, int* x, int* y) {
+  if (s.z < 0) return false;
+  int scale = 0xfffff / (s.z + 16);
+  *x = 160 + ((s.x * scale) >> 16);
+  *y = 80 + ((s.y * scale) >> 16);
+  return *x >= 0 && *x < 319 && *y > 18 && *y <= 143;
+}
+
 void orbit(uint32_t* dst, unsigned ticks) {
   static const uint32_t sky[8] = {0xff480048, 0xff24246d, 0xff244891,
                                   0xff2448da, 0xff6d6dda, 0xff6d91b6,
@@ -405,7 +415,10 @@ void orbit(uint32_t* dst, unsigned ticks) {
     int dz = -128 + (int)(elapsed + 1) / 2;
     for (unsigned i = 0; i < star_count; i++) {
       Star* s = stars + i;
-      if (s->z < 0) {
+      // Each skipped refresh can retire a star. Keep respawns and the
+      // random sequence independent of which frames SDL presents.
+      int x, y;
+      if (!project_star(*s, &x, &y)) {
         spawn(s);
         s->z |= 0x1800;
       } else
@@ -416,13 +429,8 @@ void orbit(uint32_t* dst, unsigned ticks) {
   unsigned phase = ticks < WarpTicks ? warp_frame(dst, ticks) : 0;
   for (unsigned i = 0; i < star_count; i++) {
     Star s = stars[i];
-    if (s.z < 0) continue;
-    int scale = 0xfffff / (s.z + 16);
-    int x = 160 + ((s.x * scale) >> 16), y = 80 + ((s.y * scale) >> 16);
-    if (x < 0 || x >= 319 || y <= 18 || y > 143) {
-      stars[i].z = -1;
-      continue;
-    }
+    int x, y;
+    if (!project_star(s, &x, &y)) continue;
     if (ticks < WarpTicks && rings[y - ViewTop][x]) continue;
     unsigned color = (255 - (s.z >> 6)) >> 4;
     dst[y * W + x] = ticks < WarpTicks

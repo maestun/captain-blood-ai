@@ -4,7 +4,12 @@
 #include <string.h>
 
 static Byte portraits[49610];
-static Byte dik[21765], intro[64064], arche[32000], cockpit[20514], mouse[6434];
+// Mods can move the flag planes and records after the fixed dictionary
+// prefix. Bound the allocation even for malformed directory lengths.
+enum { DictionaryPrefix = 0x1a30, MaxDictionary = 160 * 1024 };
+static Byte dik[MaxDictionary];
+static unsigned dik_size;
+static Byte intro[64064], arche[32000], cockpit[20514], mouse[6434];
 Byte icons[IconBytes], voice_data[VoiceBytes] = {0};
 Record records[MaxRecords];
 int count;
@@ -14,17 +19,20 @@ static unsigned be(const Byte* p) { return p[0] * 256u + p[1]; }
 static unsigned longword(const Byte* p) { return be(p) * 65536u + be(p + 2); }
 
 static bool read_asset(const char* dir, const char* name, Byte* data,
-                       size_t size) {
+                       size_t size, unsigned* actual) {
   char path[4096];
   int n = snprintf(path, sizeof path, "%s/%s", dir, name);
   if (n < 0 || (size_t)n >= sizeof path) return false;
   FILE* f = fopen(path, "rb");
-  bool ok =
-      f && fread(data, 1, size, f) == size && fgetc(f) == EOF && !ferror(f);
+  size_t got = f ? fread(data, 1, size, f) : 0;
+  bool ok = f && (actual ? got >= DictionaryPrefix : got == size) &&
+            fgetc(f) == EOF && !ferror(f);
   if (f) fclose(f);
   if (!ok)
-    fprintf(stderr, "Missing or wrong size: %s (expected %zu bytes)\n", path,
-            size);
+    fprintf(stderr, "Missing or wrong size: %s (expected %s%zu bytes)\n", path,
+            actual ? "a dictionary of at most " : "", size);
+  else if (actual)
+    *actual = (unsigned)got;
   return ok;
 }
 
@@ -89,7 +97,9 @@ unsigned glyph(int slot, int row) {
 
 static bool index_dialogue(void) {
   unsigned aux = longword(dik + 0xf24), bytes = longword(dik + 0xf28);
-  if (aux != 0x987 || bytes != sizeof dik - 0x1a30 - aux) return false;
+  if (aux > dik_size - DictionaryPrefix ||
+      bytes != dik_size - DictionaryPrefix - aux)
+    return false;
   unsigned pos = 0x1a30 + aux, end = pos, side = 0;
   count = 0;
   for (unsigned bank = 0; bank < Banks; bank++) {
@@ -103,7 +113,7 @@ static bool index_dialogue(void) {
     side += span;
     unsigned cursor = end;
     end += be(entry + 24);
-    if (end <= cursor || end > sizeof dik || dik[end - 1] != 255) return false;
+    if (end <= cursor || end > dik_size || dik[end - 1] != 255) return false;
     while (cursor < end - 1) {
       if (cursor + 2 > end - 1 || count == MaxRecords) return false;
       unsigned len = dik[cursor] & 31;
@@ -136,18 +146,18 @@ static bool index_dialogue(void) {
     }
     if (3 * ((consumed + 7) / 8) != span) return false;
   }
-  return end == sizeof dik && side == aux && count > 0;
+  return end == dik_size && side == aux && count > 0;
 }
 
 bool load(const char* dir) {
-  if (!read_asset(dir, "BLOOD_VX", voice_data, sizeof voice_data) ||
-      !read_asset(dir, "BLOOD_M", mouse, sizeof mouse) ||
-      !read_asset(dir, "BLOOD_P", portraits, sizeof portraits) ||
-      !read_asset(dir, "BLOOD.DIK", dik, sizeof dik) ||
-      !read_asset(dir, "IKON.DTA", icons, sizeof icons) ||
-      !read_asset(dir, "BLOOD_I", intro, sizeof intro) ||
-      !read_asset(dir, "BLOOD_K", cockpit, sizeof cockpit) ||
-      !read_asset(dir, "ARCHE", arche, sizeof arche))
+  if (!read_asset(dir, "BLOOD_VX", voice_data, sizeof voice_data, NULL) ||
+      !read_asset(dir, "BLOOD_M", mouse, sizeof mouse, NULL) ||
+      !read_asset(dir, "BLOOD_P", portraits, sizeof portraits, NULL) ||
+      !read_asset(dir, "BLOOD.DIK", dik, sizeof dik, &dik_size) ||
+      !read_asset(dir, "IKON.DTA", icons, sizeof icons, NULL) ||
+      !read_asset(dir, "BLOOD_I", intro, sizeof intro, NULL) ||
+      !read_asset(dir, "BLOOD_K", cockpit, sizeof cockpit, NULL) ||
+      !read_asset(dir, "ARCHE", arche, sizeof arche, NULL))
     return false;
   for (int l = 0; l < 3; l++)
     for (int i = 1; i <= Icons; i++)
@@ -529,13 +539,39 @@ bool rescue_scene(uint32_t* pixels, unsigned step) {
   return true;
 }
 
-// $166d4 selects the second BLOOD_I frame. Palette entry one flashes
-// the prompt without changing any of the title bitmap.
-void title_screen(uint32_t* dst, bool prompt) {
+// $1680e first changes panels when the title playlist reaches $1dfc8.
+// Use elapsed time so a muted or unavailable audio device still animates.
+// $16648 subtracts one level per RGB component every other refresh.
+void title_screen(uint32_t* dst, uint32_t elapsed_ms) {
+  enum { FirstChange = 1800, PanelPeriod = 1534, SwitchAt = 17 };
+  uint64_t ticks = (uint64_t)elapsed_ms * 60 / 1000;
+  unsigned page = 1, dim = 0;
+  if (ticks >= FirstChange) {
+    uint64_t age = ticks - FirstChange;
+    unsigned phase = age % PanelPeriod;
+    page = (age / PanelPeriod) & 1;
+    if (phase < SwitchAt) {
+      page ^= 1;
+      dim = phase / 2;
+      if (dim > 7) dim = 7;
+    } else if (phase < SwitchAt + 16) {
+      dim = 7 - (phase - SwitchAt) / 2;
+    }
+  }
+
   uint32_t colors[16];
-  for (int i = 0; i < 16; i++) colors[i] = rgb(be(intro + 64032 + i * 2));
-  if (!prompt) colors[1] = colors[0];
-  planar(dst, intro + 32000, colors, 20, H);
+  const Byte* palette = intro + 2 * 32000 + 32 * page;
+  for (int i = 0; i < 16; i++) {
+    unsigned color = be(palette + 2 * i), faded = 0;
+    for (int shift = 0; shift <= 8; shift += 4) {
+      unsigned value = (color >> shift) & 7;
+      if (value > dim) faded |= (value - dim) << shift;
+    }
+    colors[i] = rgb(faded);
+  }
+  // The prompt and its border occupy their own ink on the credits page.
+  if (page == 1) colors[1] = colors[0];
+  planar(dst, intro + page * 32000, colors, W / 16, H);
 }
 
 void bridge_screen(uint32_t* dst, unsigned enabled, unsigned step) {
